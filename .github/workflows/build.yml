@@ -22,8 +22,24 @@ jobs:
           cmake --version
           xcrun --sdk iphoneos --show-sdk-version
 
+      - name: 缓存 llama.cpp 与静态库
+        id: llama-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/llama.cpp
+            build/llama-products
+            build/lib
+          key: llama-${{ runner.os }}-v1.1.1-ios16-arm64
+
       - name: 编译 llama.cpp（iOS arm64 + Metal）
+        if: steps.llama-cache.outputs.cache-hit != 'true'
         run: bash scripts/build_llama_ios.sh
+
+      - name: 校验静态库
+        run: |
+          ls -lh build/lib/libllama_all.a
+          lipo -info build/lib/libllama_all.a
 
       - name: 编译 App
         run: bash scripts/build_app.sh
