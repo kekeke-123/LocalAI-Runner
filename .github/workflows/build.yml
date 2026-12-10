@@ -23,13 +23,13 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
 
       - name: 编译 llama.cpp（iOS arm64 + Metal）
-        run: ./scripts/build_llama_ios.sh
+        run: bash scripts/build_llama_ios.sh
 
       - name: 编译 App
-        run: ./scripts/build_app.sh
+        run: bash scripts/build_app.sh
 
       - name: 打包未签名 IPA
-        run: ./scripts/package_ipa.sh
+        run: bash scripts/package_ipa.sh
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
