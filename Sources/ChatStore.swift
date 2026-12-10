@@ -1,0 +1,391 @@
+import Foundation
+import SwiftUI
+
+struct ChatMessage: Identifiable, Codable, Equatable {
+    enum Role: String, Codable {
+        case system
+        case user
+        case assistant
+    }
+
+    var id = UUID()
+    var role: Role
+    var text: String
+}
+
+struct LocalModel: Identifiable, Hashable {
+    let url: URL
+    let isBundled: Bool
+    let sizeBytes: Int64
+
+    var id: String { url.path }
+    var name: String { url.deletingPathExtension().lastPathComponent }
+    var sizeText: String { ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file) }
+}
+
+struct AppSettings: Codable {
+    var contextSize: Int = 4096
+    var gpuLayers: Int = -1
+    var temperature: Double = 0.7
+    var topK: Int = 40
+    var topP: Double = 0.95
+    var minP: Double = 0.05
+    var repeatPenalty: Double = 1.1
+    var maxTokens: Int = 512
+    var systemPrompt: String = "你是一个运行在手机本地的助手。回答准确、直接，不啰嗦。"
+    var autoLoadLastModel: Bool = true
+
+    var sampling: SamplingSettings {
+        var value = SamplingSettings()
+        value.temperature = Float(temperature)
+        value.topK = topK
+        value.topP = Float(topP)
+        value.minP = Float(minP)
+        value.repeatPenalty = Float(repeatPenalty)
+        value.maxTokens = maxTokens
+        return value
+    }
+
+    static let storageKey = "app.settings.v1"
+
+    static func load() -> AppSettings {
+        guard let data = UserDefaults.standard.data(forKey: storageKey),
+              let value = try? JSONDecoder().decode(AppSettings.self, from: data) else {
+            return AppSettings()
+        }
+        return value
+    }
+
+    func save() {
+        guard let data = try? JSONEncoder().encode(self) else { return }
+        UserDefaults.standard.set(data, forKey: AppSettings.storageKey)
+    }
+}
+
+final class CancellationBox {
+    private let lock = NSLock()
+    private var flag = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return flag
+    }
+
+    func cancel() {
+        lock.lock()
+        flag = true
+        lock.unlock()
+    }
+
+    func reset() {
+        lock.lock()
+        flag = false
+        lock.unlock()
+    }
+}
+
+struct LoadedModelInfo {
+    var title: String
+    var quantization: String
+    var parameterCount: UInt64
+    var contextSize: Int
+    var gpuLayers: Int
+}
+
+/// @Published 状态只在主线程改，推理全部在 queue 上串行执行。
+final class ChatStore: ObservableObject {
+
+    @Published private(set) var models: [LocalModel] = []
+    @Published private(set) var currentModel: LocalModel?
+    @Published var messages: [ChatMessage] = []
+    @Published var isGenerating = false
+    @Published var isLoadingModel = false
+    @Published var prefillProgress: Double = 0
+    @Published var errorMessage: String?
+    @Published var loadedInfo: LoadedModelInfo?
+    @Published var lastStats: GenerationStats?
+    @Published var input: String = ""
+    @Published var pulse = 0
+    @Published var settings = AppSettings.load() {
+        didSet { settings.save() }
+    }
+
+    private let engine = LlamaEngine()
+    private let queue = DispatchQueue(label: "localai.inference", qos: .userInitiated)
+    private let cancellation = CancellationBox()
+    private var didBootstrap = false
+
+    static let modelsDirectory: URL = {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return documents.appendingPathComponent("Models", isDirectory: true)
+    }()
+
+    private static var sessionFile: URL {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return documents.appendingPathComponent("session.json")
+    }
+
+    init() {
+        try? FileManager.default.createDirectory(at: Self.modelsDirectory, withIntermediateDirectories: true)
+    }
+
+    // MARK: - 启动
+
+    func bootstrap() {
+        guard !didBootstrap else { return }
+        didBootstrap = true
+        refreshModels()
+        loadSession()
+        if settings.autoLoadLastModel,
+           let saved = UserDefaults.standard.string(forKey: "lastModelPath"),
+           let model = models.first(where: { $0.url.path == saved }) {
+            loadModel(model)
+        }
+    }
+
+    // MARK: - 模型文件
+
+    func refreshModels() {
+        var found: [LocalModel] = []
+        let manager = FileManager.default
+
+        if let items = try? manager.contentsOfDirectory(at: Self.modelsDirectory,
+                                                        includingPropertiesForKeys: [.fileSizeKey],
+                                                        options: [.skipsHiddenFiles]) {
+            for item in items where item.pathExtension.lowercased() == "gguf" {
+                let size = (try? item.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap { Int64($0) } ?? 0
+                found.append(LocalModel(url: item, isBundled: false, sizeBytes: size))
+            }
+        }
+
+        for directory in [nil, "Models"] as [String?] {
+            if let bundled = Bundle.main.urls(forResourcesWithExtension: "gguf", subdirectory: directory) {
+                for item in bundled where !found.contains(where: { $0.url.path == item.path }) {
+                    let size = (try? item.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap { Int64($0) } ?? 0
+                    found.append(LocalModel(url: item, isBundled: true, sizeBytes: size))
+                }
+            }
+        }
+
+        models = found.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    @discardableResult
+    func importModel(from url: URL) -> LocalModel? {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+        guard url.pathExtension.lowercased() == "gguf" else {
+            errorMessage = "只支持 .gguf 格式的模型文件"
+            return nil
+        }
+
+        var destination = Self.modelsDirectory.appendingPathComponent(url.lastPathComponent)
+        var counter = 2
+        while FileManager.default.fileExists(atPath: destination.path) {
+            let base = url.deletingPathExtension().lastPathComponent
+            destination = Self.modelsDirectory.appendingPathComponent("\(base) \(counter).gguf")
+            counter += 1
+        }
+
+        do {
+            try FileManager.default.copyItem(at: url, to: destination)
+        } catch {
+            errorMessage = "导入失败：\(error.localizedDescription)"
+            return nil
+        }
+
+        refreshModels()
+        return models.first { $0.url == destination }
+    }
+
+    func delete(_ model: LocalModel) {
+        guard !model.isBundled else { return }
+        if currentModel?.id == model.id {
+            unload()
+        }
+        try? FileManager.default.removeItem(at: model.url)
+        if UserDefaults.standard.string(forKey: "lastModelPath") == model.url.path {
+            UserDefaults.standard.removeObject(forKey: "lastModelPath")
+        }
+        refreshModels()
+    }
+
+    static func freeSpaceText() -> String {
+        let values = try? URL(fileURLWithPath: NSHomeDirectory())
+            .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        guard let bytes = values?.volumeAvailableCapacityForImportantUsage else { return "未知" }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    // MARK: - 加载与卸载
+
+    func loadModel(_ model: LocalModel) {
+        guard !isLoadingModel else { return }
+        isLoadingModel = true
+        errorMessage = nil
+        currentModel = model
+        let context = settings.contextSize
+        let layers = Int32(settings.gpuLayers)
+        let path = model.url.path
+        let engine = self.engine
+
+        queue.async { [weak self] in
+            do {
+                try engine.load(path: path, requestedContext: context, gpuLayers: layers)
+                let info = LoadedModelInfo(title: engine.modelTitle,
+                                           quantization: engine.quantization,
+                                           parameterCount: engine.parameterCount,
+                                           contextSize: engine.contextSize,
+                                           gpuLayers: Int(engine.offloadedLayers))
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.loadedInfo = info
+                    self.isLoadingModel = false
+                    self.lastStats = nil
+                    self.messages = []
+                    UserDefaults.standard.set(path, forKey: "lastModelPath")
+                }
+            } catch {
+                let message = error.localizedDescription
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.isLoadingModel = false
+                    self.loadedInfo = nil
+                    self.currentModel = nil
+                    self.errorMessage = message
+                }
+            }
+        }
+    }
+
+    func unload() {
+        cancellation.cancel()
+        let engine = self.engine
+        queue.async { [weak self] in
+            engine.shutdown()
+            DispatchQueue.main.async {
+                self?.loadedInfo = nil
+                self?.currentModel = nil
+                self?.isGenerating = false
+            }
+        }
+    }
+
+    var canChat: Bool { loadedInfo != nil }
+
+    // MARK: - 对话
+
+    func send() {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !isGenerating, canChat else { return }
+        input = ""
+
+        messages.append(ChatMessage(role: .user, text: text))
+        let placeholder = ChatMessage(role: .assistant, text: "")
+        messages.append(placeholder)
+        let assistantID = placeholder.id
+        let history = Array(messages.dropLast())
+        let system = settings.systemPrompt
+        let sampling = settings.sampling
+        let engine = self.engine
+        let cancellation = self.cancellation
+
+        isGenerating = true
+        prefillProgress = 0
+        cancellation.reset()
+
+        queue.async { [weak self] in
+            do {
+                let (stats, finalText) = try engine.generate(
+                    messages: history,
+                    systemPrompt: system,
+                    settings: sampling,
+                    onText: { chunk in
+                        DispatchQueue.main.async {
+                            self?.append(chunk, to: assistantID)
+                        }
+                    },
+                    onPrefill: { done, total in
+                        DispatchQueue.main.async {
+                            self?.prefillProgress = total > 0 ? Double(done) / Double(total) : 1
+                        }
+                    },
+                    isCancelled: { cancellation.isCancelled })
+
+                DispatchQueue.main.async {
+                    self?.finish(assistantID: assistantID, text: finalText, stats: stats)
+                }
+            } catch {
+                let message = error.localizedDescription
+                DispatchQueue.main.async {
+                    self?.fail(assistantID: assistantID, message: message)
+                }
+            }
+        }
+    }
+
+    func stop() {
+        cancellation.cancel()
+    }
+
+    func clearConversation() {
+        guard !isGenerating else { return }
+        messages = []
+        let engine = self.engine
+        queue.async {
+            engine.resetContext()
+        }
+    }
+
+    private func append(_ chunk: String, to id: UUID) {
+        guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
+        messages[index].text += chunk
+        pulse &+= 1
+    }
+
+    private func finish(assistantID: UUID, text: String, stats: GenerationStats) {
+        if let index = messages.firstIndex(where: { $0.id == assistantID }) {
+            var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if value.isEmpty { value = "（没有生成内容）" }
+            messages[index].text = value
+        }
+        lastStats = stats
+        isGenerating = false
+        prefillProgress = 0
+        pulse &+= 1
+        saveSession()
+    }
+
+    private func fail(assistantID: UUID, message: String) {
+        if let index = messages.firstIndex(where: { $0.id == assistantID }) {
+            messages[index].text = "生成失败：\(message)"
+        }
+        errorMessage = message
+        isGenerating = false
+        prefillProgress = 0
+        pulse &+= 1
+    }
+
+    // MARK: - 会话存档
+
+    private func saveSession() {
+        guard let data = try? JSONEncoder().encode(messages) else { return }
+        try? data.write(to: Self.sessionFile, options: .atomic)
+    }
+
+    private func loadSession() {
+        guard let data = try? Data(contentsOf: Self.sessionFile),
+              let saved = try? JSONDecoder().decode([ChatMessage].self, from: data) else { return }
+        messages = saved
+    }
+
+    var statusText: String {
+        if isGenerating, (lastStats?.generatedTokens ?? 0) == 0 {
+            return "读取提示 \(Int(prefillProgress * 100))%"
+        }
+        guard let stats = lastStats else { return "" }
+        return String(format: "%.1f tok/s", stats.tokensPerSecond) + " · 上下文 \(stats.contextTokens)"
+    }
+}

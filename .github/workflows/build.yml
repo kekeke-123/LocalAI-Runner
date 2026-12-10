@@ -1,0 +1,50 @@
+name: build-unsigned-ipa
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 环境信息
+        run: |
+          xcodebuild -version
+          cmake --version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: 编译 llama.cpp（iOS arm64 + Metal）
+        run: ./scripts/build_llama_ios.sh
+
+      - name: 编译 App
+        run: ./scripts/build_app.sh
+
+      - name: 打包未签名 IPA
+        run: ./scripts/package_ipa.sh
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalAI-unsigned-ipa
+          path: dist/*.ipa
+          if-no-files-found: error
+
+      - name: 更新 Release（可直接下载 ipa）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ipa-latest
+          name: 最新未签名 IPA
+          body: |
+            由 GitHub Actions 自动构建，未做任何代码签名。
+            用 Sideloadly / AltStore / TrollStore 重签或直接安装。
+          files: dist/*.ipa
+          fail_on_unmatched_files: true
