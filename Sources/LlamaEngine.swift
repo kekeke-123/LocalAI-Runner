@@ -397,35 +397,44 @@ final class LlamaEngine {
     private func tokenize(_ text: String) throws -> [llama_token] {
         var bytes = Array(text.utf8)
         guard !bytes.isEmpty else { return [] }
-        return try bytes.withUnsafeMutableBufferPointer { buffer -> [llama_token] in
-            guard let base = buffer.baseAddress else { throw LlamaError.tokenizeFailed }
-            let probe = llama_tokenize(vocab,
-                                       UnsafeRawPointer(base).assumingMemoryBound(to: CChar.self),
-                                       Int32(buffer.count),
-                                       nil,
-                                       0,
-                                       false,
-                                       true)
-            if probe == 0 { return [] }
-            // 负数表示“需要这么多 token”，正数表示已经装得下
+
+        var result: [llama_token] = []
+        var failed = false
+
+        bytes.withUnsafeMutableBufferPointer { buffer in
+            guard let base = buffer.baseAddress else {
+                failed = true
+                return
+            }
+            let byteCount = Int32(buffer.count)
+            let textPointer = UnsafeRawPointer(base).assumingMemoryBound(to: CChar.self)
+
+            let probe = llama_tokenize(vocab, textPointer, byteCount, nil, 0, false, true)
+            if probe == 0 { return }
+            // 负数表示“需要这么多 token”，正数表示装得下
             let needed = probe < 0 ? Int(-probe) : Int(probe)
-            if needed <= 0 || needed > 1_000_000 { throw LlamaError.tokenizeFailed }
-            var output = [llama_token](repeating: 0, count: needed)
-            let written = output.withUnsafeMutableBufferPointer { out -> Int32 in
-                llama_tokenize(vocab,
-                               UnsafeRawPointer(base).assumingMemoryBound(to: CChar.self),
-                               Int32(buffer.count),
-                               out.baseAddress,
-                               Int32(output.count),
-                               false,
-                               true)
+            if needed <= 0 || needed > 1_000_000 {
+                failed = true
+                return
             }
-            if written <= 0 { throw LlamaError.tokenizeFailed }
-            if Int(written) < output.count {
-                output.removeSubrange(Int(written)..<output.count)
+
+            var tokens = [llama_token](repeating: 0, count: needed)
+            let capacity = Int32(needed)
+            let written = tokens.withUnsafeMutableBufferPointer { out -> Int32 in
+                llama_tokenize(vocab, textPointer, byteCount, out.baseAddress, capacity, false, true)
             }
-            return output
+            if written <= 0 {
+                failed = true
+                return
+            }
+            if Int(written) < tokens.count {
+                tokens.removeSubrange(Int(written)..<tokens.count)
+            }
+            result = tokens
         }
+
+        if failed { throw LlamaError.tokenizeFailed }
+        return result
     }
 
     /// 逐字节累积，只输出完整可解码的 UTF-8 片段
