@@ -185,6 +185,18 @@ final class ChatStore: ObservableObject {
             }
         }
 
+        // 兜底：直接扫 .app/Models，避免 urls(forResourcesWithExtension:) 在某些打包方式下漏掉内置模型
+        let bundleModels = Bundle.main.bundleURL.appendingPathComponent("Models", isDirectory: true)
+        if let items = try? manager.contentsOfDirectory(at: bundleModels,
+                                                        includingPropertiesForKeys: [.fileSizeKey],
+                                                        options: [.skipsHiddenFiles]) {
+            for item in items where item.pathExtension.lowercased() == "gguf"
+                && !found.contains(where: { $0.url.path == item.path }) {
+                let size = (try? item.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap { Int64($0) } ?? 0
+                found.append(LocalModel(url: item, isBundled: true, sizeBytes: size))
+            }
+        }
+
         models = found.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
