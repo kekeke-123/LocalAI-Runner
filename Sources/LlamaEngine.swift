@@ -406,8 +406,11 @@ final class LlamaEngine {
                                        0,
                                        false,
                                        true)
-            if probe <= 0 { throw LlamaError.tokenizeFailed }
-            var output = [llama_token](repeating: 0, count: Int(probe))
+            if probe == 0 { return [] }
+            // 负数表示“需要这么多 token”，正数表示已经装得下
+            let needed = probe < 0 ? Int(-probe) : Int(probe)
+            if needed <= 0 || needed > 1_000_000 { throw LlamaError.tokenizeFailed }
+            var output = [llama_token](repeating: 0, count: needed)
             let written = output.withUnsafeMutableBufferPointer { out -> Int32 in
                 llama_tokenize(vocab,
                                UnsafeRawPointer(base).assumingMemoryBound(to: CChar.self),
