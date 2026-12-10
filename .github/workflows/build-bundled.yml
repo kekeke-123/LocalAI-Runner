@@ -1,0 +1,66 @@
+name: build-qwen-bundle
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 缓存 llama.cpp 与静态库
+        id: llama-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/llama.cpp
+            build/llama-products
+            build/lib
+          key: llama-${{ runner.os }}-v1.1.1-ios16-arm64
+
+      - name: 编译 llama.cpp（iOS arm64 + Metal）
+        if: steps.llama-cache.outputs.cache-hit != 'true'
+        run: bash scripts/build_llama_ios.sh
+
+      - name: 缓存内置模型
+        id: model-cache
+        uses: actions/cache@v4
+        with:
+          path: Resources/Models
+          key: model-qwen2.5-0.5b-instruct-q4_k_m
+
+      - name: 下载 Qwen2.5-0.5B 模型
+        if: steps.model-cache.outputs.cache-hit != 'true'
+        run: bash scripts/fetch_model.sh
+
+      - name: 编译 App（含内置模型）
+        run: bash scripts/build_app.sh
+
+      - name: 打包未签名 IPA
+        env:
+          IPA_SUFFIX: qwen2.5-0.5b
+        run: bash scripts/package_ipa.sh
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalAI-qwen2.5-0.5b-ipa
+          path: dist/*.ipa
+          if-no-files-found: error
+
+      - name: 发布 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ipa-qwen2.5-0.5b
+          name: 内置 Qwen2.5-0.5B 的未签名 IPA
+          body: |
+            App 内已打包 qwen2.5-0.5b-instruct Q4_K_M，首次启动直接加载，不需要再导入模型。
+            未签名，需要 Sideloadly / AltStore 重签，或用 TrollStore 安装。
+          files: dist/*.ipa
+          fail_on_unmatched_files: true

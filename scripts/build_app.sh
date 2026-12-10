@@ -19,6 +19,15 @@ if [ -f "$ROOT/Resources/AppIcon.png" ]; then
   sips -s format png -z 180 180 "$ROOT/Resources/AppIcon.png" --out "$APP/AppIcon60x60@3x.png" >/dev/null
 fi
 
+if compgen -G "$ROOT/Resources/Models/*.gguf" > /dev/null; then
+  echo "==> 打包内置模型"
+  mkdir -p "$APP/Models"
+  cp "$ROOT/Resources/Models/"*.gguf "$APP/Models/"
+  du -sh "$APP/Models"
+else
+  echo "==> 无内置模型（纯空包）"
+fi
+
 SOURCES=()
 while IFS= read -r line; do SOURCES+=("$line"); done < <(find "$ROOT/Sources" -maxdepth 1 -name '*.swift' | sort)
 if [ "${#SOURCES[@]}" -eq 0 ]; then

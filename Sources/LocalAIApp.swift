@@ -11,9 +11,7 @@ struct LocalAIApp: App {
                 .preferredColorScheme(.dark)
                 .onAppear { store.bootstrap() }
                 .onOpenURL { url in
-                    if let model = store.importModel(from: url), store.canChat == false {
-                        store.loadModel(model)
-                    }
+                    store.importModels([url])
                 }
         }
     }

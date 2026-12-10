@@ -25,7 +25,16 @@ GitHub Actions 全自动，推 `main` 或手动 `workflow_dispatch`：
 5. 产物推到 Actions Artifacts，同时发到 `ipa-latest` Release，可直接下载
 
 下载地址（每次构建自动覆盖）：
-`https://github.com/kekeke-123/LocalAI-Runner/releases/download/ipa-latest/LocalAI-0.1.0-b1-unsigned.ipa`
+`https://github.com/kekeke-123/LocalAI-Runner/releases/download/ipa-latest/LocalAI-0.1.1-b1-unsigned.ipa`
+
+## 两个包
+
+| 包 | 触发方式 | 内容 |
+| --- | --- | --- |
+| `build-unsigned-ipa` | push main / 手动 | 空包，不带模型，只含推理内核 |
+| `build-qwen-bundle` | 手动 workflow_dispatch | 内置 qwen2.5-0.5b-instruct Q4_K_M，启动直接可用 |
+
+内置模型走 `scripts/fetch_model.sh` 在 CI 里下载到 `Resources/Models/`，不打进 git。要换模型改 `MODEL_NAME` / `MODEL_URL` 两个环境变量即可，App 会自动把 `.app/Models/*.gguf` 识别成「内置」。
 
 本地 macOS 复现：
 

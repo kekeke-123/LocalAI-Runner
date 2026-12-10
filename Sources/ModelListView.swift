@@ -37,6 +37,20 @@ struct ModelListView: View {
                     Text("支持 GGUF 格式的 Qwen、Llama、Gemma 等架构。iPhone 上建议用 Q4_K_M 之类的 4 bit 量化，参数量 0.3B–4B 比较合适。")
                 }
 
+                if store.isImporting {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView(value: store.importProgress)
+                            Text("\(Int(store.importProgress * 100))%")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    } header: {
+                        Text("正在导入")
+                    }
+                }
+
                 if let info = store.loadedInfo {
                     Section("当前加载") {
                         LabeledContent("模型", value: info.title)
@@ -61,6 +75,7 @@ struct ModelListView: View {
                     } label: {
                         Image(systemName: "plus")
                     }
+                    .disabled(store.isImporting)
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") { dismiss() }
@@ -117,15 +132,7 @@ struct ModelListView: View {
     private func handle(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
-            var first: LocalModel?
-            for url in urls {
-                if let model = store.importModel(from: url), first == nil {
-                    first = model
-                }
-            }
-            if !store.canChat, let model = first {
-                store.loadModel(model)
-            }
+            store.importModels(urls)
         case .failure(let error):
             store.errorMessage = error.localizedDescription
         }

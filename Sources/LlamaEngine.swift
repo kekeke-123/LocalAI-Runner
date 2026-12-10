@@ -157,6 +157,7 @@ final class LlamaEngine {
                   settings: SamplingSettings,
                   onText: @escaping (String) -> Void,
                   onPrefill: @escaping (Int, Int) -> Void,
+                  onStarted: @escaping () -> Void,
                   isCancelled: () -> Bool) throws -> (GenerationStats, String) {
 
         guard let ctx, let vocab else { throw LlamaError.notLoaded }
@@ -201,16 +202,20 @@ final class LlamaEngine {
         while common < shared, kvTokens[common] == promptTokens[common] {
             common += 1
         }
+        // 前缀恰好覆盖整个提示词时，退一格重算最后一个 token，
+        // 否则采样会用到上一轮遗留的 logits
+        if common == promptTokens.count, common > 0 {
+            common -= 1
+        }
         if common < kvTokens.count {
             if let memory = llama_get_memory(ctx) {
-                llama_memory_seq_rm(memory, 0, llama_pos(common), -1)
+                _ = llama_memory_seq_rm(memory, 0, llama_pos(common), -1)
             }
             kvTokens.removeSubrange(common..<kvTokens.count)
         }
 
         // 预填充
-        let decodeStart = DispatchTime.now().uptimeNanoseconds
-        var prefillStart = Double(decodeStart) / 1_000_000_000
+        let prefillStart = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
         var aborted = false
         let batchLimit = max(1, Int(llama_n_batch(ctx)))
         var index = common
@@ -237,7 +242,7 @@ final class LlamaEngine {
         if aborted {
             return (stats, "")
         }
-        prefillStart = 0
+        onStarted()
 
         let chain = llama_sampler_chain_init(llama_sampler_chain_default_params())
         defer { llama_sampler_free(chain) }

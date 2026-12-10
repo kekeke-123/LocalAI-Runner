@@ -93,6 +93,12 @@ struct LoadedModelInfo {
     var gpuLayers: Int
 }
 
+enum ChatPhase {
+    case idle
+    case prefill
+    case generating
+}
+
 /// @Published 状态只在主线程改，推理全部在 queue 上串行执行。
 final class ChatStore: ObservableObject {
 
@@ -101,20 +107,25 @@ final class ChatStore: ObservableObject {
     @Published var messages: [ChatMessage] = []
     @Published var isGenerating = false
     @Published var isLoadingModel = false
+    @Published var isImporting = false
+    @Published var importProgress: Double = 0
     @Published var prefillProgress: Double = 0
+    @Published var phase: ChatPhase = .idle
     @Published var errorMessage: String?
     @Published var loadedInfo: LoadedModelInfo?
     @Published var lastStats: GenerationStats?
     @Published var input: String = ""
     @Published var pulse = 0
     @Published var settings = AppSettings.load() {
-        didSet { settings.save() }
+        didSet { scheduleSettingsSave() }
     }
 
     private let engine = LlamaEngine()
     private let queue = DispatchQueue(label: "localai.inference", qos: .userInitiated)
     private let cancellation = CancellationBox()
     private var didBootstrap = false
+    private var lastPulseTime: TimeInterval = 0
+    private var saveWork: DispatchWorkItem?
 
     static let modelsDirectory: URL = {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -137,10 +148,16 @@ final class ChatStore: ObservableObject {
         didBootstrap = true
         refreshModels()
         loadSession()
+
         if settings.autoLoadLastModel,
            let saved = UserDefaults.standard.string(forKey: "lastModelPath"),
            let model = models.first(where: { $0.url.path == saved }) {
             loadModel(model)
+            return
+        }
+        // 没有历史选择时，优先用内置模型，省得用户还要手动点一次
+        if let bundled = models.first(where: { $0.isBundled }) {
+            loadModel(bundled)
         }
     }
 
@@ -171,37 +188,61 @@ final class ChatStore: ObservableObject {
         models = found.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    @discardableResult
-    func importModel(from url: URL) -> LocalModel? {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-
-        guard url.pathExtension.lowercased() == "gguf" else {
+    /// 拷贝在后台队列做，避免大文件导入时卡住界面
+    func importModels(_ urls: [URL], autoLoad: Bool = true) {
+        guard !isImporting else { return }
+        let candidates = urls.filter { $0.pathExtension.lowercased() == "gguf" }
+        guard !candidates.isEmpty else {
             errorMessage = "只支持 .gguf 格式的模型文件"
-            return nil
+            return
         }
 
-        var destination = Self.modelsDirectory.appendingPathComponent(url.lastPathComponent)
-        var counter = 2
-        while FileManager.default.fileExists(atPath: destination.path) {
-            let base = url.deletingPathExtension().lastPathComponent
-            destination = Self.modelsDirectory.appendingPathComponent("\(base) \(counter).gguf")
-            counter += 1
-        }
+        isImporting = true
+        importProgress = 0
+        let total = Double(candidates.count)
 
-        do {
-            try FileManager.default.copyItem(at: url, to: destination)
-        } catch {
-            errorMessage = "导入失败：\(error.localizedDescription)"
-            return nil
-        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var imported: [URL] = []
+            for (index, url) in candidates.enumerated() {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
 
-        refreshModels()
-        return models.first { $0.url == destination }
+                var destination = Self.modelsDirectory.appendingPathComponent(url.lastPathComponent)
+                var counter = 2
+                while FileManager.default.fileExists(atPath: destination.path) {
+                    let base = url.deletingPathExtension().lastPathComponent
+                    destination = Self.modelsDirectory.appendingPathComponent("\(base) \(counter).gguf")
+                    counter += 1
+                }
+
+                do {
+                    try FileManager.default.copyItem(at: url, to: destination)
+                    imported.append(destination)
+                } catch {
+                    let message = error.localizedDescription
+                    DispatchQueue.main.async { self?.errorMessage = "导入失败：\(message)" }
+                }
+
+                let progress = Double(index + 1) / total
+                DispatchQueue.main.async { self?.importProgress = progress }
+            }
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isImporting = false
+                self.importProgress = 0
+                self.refreshModels()
+                if autoLoad, !self.canChat,
+                   let firstURL = imported.first,
+                   let model = self.models.first(where: { $0.url.path == firstURL.path }) {
+                    self.loadModel(model)
+                }
+            }
+        }
     }
 
     func delete(_ model: LocalModel) {
-        guard !model.isBundled else { return }
+        guard !model.isBundled, !isGenerating else { return }
         if currentModel?.id == model.id {
             unload()
         }
@@ -222,7 +263,7 @@ final class ChatStore: ObservableObject {
     // MARK: - 加载与卸载
 
     func loadModel(_ model: LocalModel) {
-        guard !isLoadingModel else { return }
+        guard !isLoadingModel, !isGenerating else { return }
         isLoadingModel = true
         errorMessage = nil
         currentModel = model
@@ -244,7 +285,10 @@ final class ChatStore: ObservableObject {
                     self.loadedInfo = info
                     self.isLoadingModel = false
                     self.lastStats = nil
+                    self.phase = .idle
+                    // 换模型后旧对话的上下文已经作废，一起清掉
                     self.messages = []
+                    self.saveSession()
                     UserDefaults.standard.set(path, forKey: "lastModelPath")
                 }
             } catch {
@@ -269,6 +313,7 @@ final class ChatStore: ObservableObject {
                 self?.loadedInfo = nil
                 self?.currentModel = nil
                 self?.isGenerating = false
+                self?.phase = .idle
             }
         }
     }
@@ -293,7 +338,9 @@ final class ChatStore: ObservableObject {
         let cancellation = self.cancellation
 
         isGenerating = true
+        phase = .prefill
         prefillProgress = 0
+        lastStats = nil
         cancellation.reset()
 
         queue.async { [weak self] in
@@ -310,6 +357,11 @@ final class ChatStore: ObservableObject {
                     onPrefill: { done, total in
                         DispatchQueue.main.async {
                             self?.prefillProgress = total > 0 ? Double(done) / Double(total) : 1
+                        }
+                    },
+                    onStarted: {
+                        DispatchQueue.main.async {
+                            self?.phase = .generating
                         }
                     },
                     isCancelled: { cancellation.isCancelled })
@@ -333,6 +385,7 @@ final class ChatStore: ObservableObject {
     func clearConversation() {
         guard !isGenerating else { return }
         messages = []
+        saveSession()
         let engine = self.engine
         queue.async {
             engine.resetContext()
@@ -342,7 +395,12 @@ final class ChatStore: ObservableObject {
     private func append(_ chunk: String, to id: UUID) {
         guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
         messages[index].text += chunk
-        pulse &+= 1
+        // 滚动节流，别每个 token 都触发一次布局
+        let now = Date().timeIntervalSince1970
+        if now - lastPulseTime > 0.09 {
+            pulse &+= 1
+            lastPulseTime = now
+        }
     }
 
     private func finish(assistantID: UUID, text: String, stats: GenerationStats) {
@@ -353,6 +411,7 @@ final class ChatStore: ObservableObject {
         }
         lastStats = stats
         isGenerating = false
+        phase = .idle
         prefillProgress = 0
         pulse &+= 1
         saveSession()
@@ -364,11 +423,20 @@ final class ChatStore: ObservableObject {
         }
         errorMessage = message
         isGenerating = false
+        phase = .idle
         prefillProgress = 0
         pulse &+= 1
     }
 
-    // MARK: - 会话存档
+    // MARK: - 设置与存档
+
+    private func scheduleSettingsSave() {
+        saveWork?.cancel()
+        let snapshot = settings
+        let work = DispatchWorkItem { snapshot.save() }
+        saveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
 
     private func saveSession() {
         guard let data = try? JSONEncoder().encode(messages) else { return }
@@ -382,10 +450,14 @@ final class ChatStore: ObservableObject {
     }
 
     var statusText: String {
-        if isGenerating, (lastStats?.generatedTokens ?? 0) == 0 {
+        switch phase {
+        case .prefill:
             return "读取提示 \(Int(prefillProgress * 100))%"
+        case .generating:
+            return "生成中 · 上下文 \(loadedInfo?.contextSize ?? 0)"
+        case .idle:
+            guard let stats = lastStats else { return "" }
+            return String(format: "%.1f tok/s", stats.tokensPerSecond) + " · 上下文 \(stats.contextTokens)"
         }
-        guard let stats = lastStats else { return "" }
-        return String(format: "%.1f tok/s", stats.tokensPerSecond) + " · 上下文 \(stats.contextTokens)"
     }
 }
