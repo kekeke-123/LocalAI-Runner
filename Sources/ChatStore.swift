@@ -10,7 +10,12 @@ struct ChatMessage: Identifiable, Codable, Equatable {
 
     var id = UUID()
     var role: Role
+    /// 展示用的正文（思考块已经被切走）
     var text: String
+    /// 模型吐出的思考过程
+    var reasoning: String?
+    /// 模型的原始输出，流式解析用
+    var raw: String?
 }
 
 struct LocalModel: Identifiable, Hashable {
@@ -34,6 +39,8 @@ struct AppSettings: Codable {
     var maxTokens: Int = 512
     var systemPrompt: String = "你是一个运行在手机本地的助手。回答准确、直接，不啰嗦。"
     var autoLoadLastModel: Bool = true
+    var disableThinking: Bool = true
+    var threadCount: Int = 4
 
     var sampling: SamplingSettings {
         var value = SamplingSettings()
@@ -91,6 +98,8 @@ struct LoadedModelInfo {
     var parameterCount: UInt64
     var contextSize: Int
     var gpuLayers: Int
+    var threads: Int
+    var compute: String
 }
 
 enum ChatPhase {
@@ -116,6 +125,7 @@ final class ChatStore: ObservableObject {
     @Published var lastStats: GenerationStats?
     @Published var input: String = ""
     @Published var pulse = 0
+    @Published var thinkingIDs: Set<UUID> = []
     @Published var settings = AppSettings.load() {
         didSet { scheduleSettingsSave() }
     }
@@ -281,17 +291,20 @@ final class ChatStore: ObservableObject {
         currentModel = model
         let context = settings.contextSize
         let layers = Int32(settings.gpuLayers)
+        let threads = settings.threadCount
         let path = model.url.path
         let engine = self.engine
 
         queue.async { [weak self] in
             do {
-                try engine.load(path: path, requestedContext: context, gpuLayers: layers)
+                try engine.load(path: path, requestedContext: context, gpuLayers: layers, threads: threads)
                 let info = LoadedModelInfo(title: engine.modelTitle,
                                            quantization: engine.quantization,
                                            parameterCount: engine.parameterCount,
                                            contextSize: engine.contextSize,
-                                           gpuLayers: Int(engine.offloadedLayers))
+                                           gpuLayers: Int(engine.offloadedLayers),
+                                           threads: engine.threadCount,
+                                           compute: engine.supportsGPU && layers != 0 ? "Metal" : "CPU")
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.loadedInfo = info
@@ -346,6 +359,7 @@ final class ChatStore: ObservableObject {
         let history = Array(messages.dropLast())
         let system = settings.systemPrompt
         let sampling = settings.sampling
+        let disableThinking = settings.disableThinking
         let engine = self.engine
         let cancellation = self.cancellation
 
@@ -361,6 +375,7 @@ final class ChatStore: ObservableObject {
                     messages: history,
                     systemPrompt: system,
                     settings: sampling,
+                    disableThinking: disableThinking,
                     onText: { chunk in
                         DispatchQueue.main.async {
                             self?.append(chunk, to: assistantID)
@@ -397,6 +412,7 @@ final class ChatStore: ObservableObject {
     func clearConversation() {
         guard !isGenerating else { return }
         messages = []
+        thinkingIDs = []
         saveSession()
         let engine = self.engine
         queue.async {
@@ -406,7 +422,20 @@ final class ChatStore: ObservableObject {
 
     private func append(_ chunk: String, to id: UUID) {
         guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
-        messages[index].text += chunk
+        var message = messages[index]
+        var buffer = message.raw ?? ""
+        buffer += chunk
+        message.raw = buffer
+
+        let parsed = ReasoningParser.parse(buffer)
+        message.text = parsed.answer
+        message.reasoning = parsed.reasoning.isEmpty ? nil : parsed.reasoning
+        if parsed.isThinking {
+            thinkingIDs.insert(id)
+        } else {
+            thinkingIDs.remove(id)
+        }
+        messages[index] = message
         // 滚动节流，别每个 token 都触发一次布局
         let now = Date().timeIntervalSince1970
         if now - lastPulseTime > 0.09 {
@@ -417,10 +446,14 @@ final class ChatStore: ObservableObject {
 
     private func finish(assistantID: UUID, text: String, stats: GenerationStats) {
         if let index = messages.firstIndex(where: { $0.id == assistantID }) {
-            var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parsed = ReasoningParser.parse(text)
+            var value = parsed.answer.trimmingCharacters(in: .whitespacesAndNewlines)
             if value.isEmpty { value = "（没有生成内容）" }
             messages[index].text = value
+            messages[index].raw = text
+            messages[index].reasoning = parsed.reasoning.isEmpty ? nil : parsed.reasoning
         }
+        thinkingIDs.remove(assistantID)
         lastStats = stats
         isGenerating = false
         phase = .idle

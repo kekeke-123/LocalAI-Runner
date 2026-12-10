@@ -24,7 +24,7 @@ struct SamplingSettings {
     var topP: Float = 0.95
     var minP: Float = 0.05
     var repeatPenalty: Float = 1.1
-    var penaltyLastN: Int = 64
+    var penaltyLastN: Int = 256
     var maxTokens: Int = 512
     var stopSequences: [String] = []
 }
@@ -58,6 +58,8 @@ final class LlamaEngine {
     private(set) var parameterCount: UInt64 = 0
     private(set) var supportsGPU = false
     private(set) var offloadedLayers: Int32 = 0
+    private(set) var threadCount = 4
+    private(set) var supportsThinkingSwitch = false
 
     var isLoaded: Bool { ctx != nil }
 
@@ -85,7 +87,7 @@ final class LlamaEngine {
         offloadedLayers = 0
     }
 
-    func load(path: String, requestedContext: Int, gpuLayers: Int32) throws {
+    func load(path: String, requestedContext: Int, gpuLayers: Int32, threads: Int) throws {
         shutdown()
 
         if !backendReady {
@@ -132,9 +134,10 @@ final class LlamaEngine {
         cparams.n_batch = 512
         cparams.n_ubatch = 512
         cparams.n_seq_max = 1
-        let threads = Int32(max(2, min(6, ProcessInfo.processInfo.activeProcessorCount)))
-        cparams.n_threads = threads
-        cparams.n_threads_batch = threads
+        let workerCount = Int32(max(1, min(8, threads)))
+        threadCount = Int(workerCount)
+        cparams.n_threads = workerCount
+        cparams.n_threads_batch = workerCount
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO
         cparams.offload_kqv = true
         cparams.type_k = GGML_TYPE_F16
@@ -148,6 +151,13 @@ final class LlamaEngine {
         ctx = created
         contextSize = Int(llama_n_ctx(created))
         kvTokens = []
+
+        let templateLower = (chatTemplate ?? "").lowercased()
+        let titleLower = modelTitle.lowercased()
+        supportsThinkingSwitch = templateLower.contains("think") || titleLower.contains("qwen3")
+
+        // 预热：先把 Metal shader 编译和第一张计算图建好，别让用户的第一句话等这个
+        warmup()
     }
 
     // MARK: - 生成
@@ -155,6 +165,7 @@ final class LlamaEngine {
     func generate(messages: [ChatMessage],
                   systemPrompt: String,
                   settings: SamplingSettings,
+                  disableThinking: Bool,
                   onText: @escaping (String) -> Void,
                   onPrefill: @escaping (Int, Int) -> Void,
                   onStarted: @escaping () -> Void,
@@ -172,6 +183,12 @@ final class LlamaEngine {
             turns.append((message.role.rawValue, message.text))
         }
         guard !turns.isEmpty else { return (stats, "") }
+
+        // Qwen3 系列的软开关：在最后一条用户消息后加 /no_think，让它直接给结论
+        if disableThinking, supportsThinkingSwitch,
+           let lastUser = turns.lastIndex(where: { $0.role == "user" }) {
+            turns[lastUser].content += " /no_think"
+        }
 
         // 上下文预算：给输出留空间，超了就丢掉最早的一轮对话
         let budget = max(256, contextSize - max(64, settings.maxTokens))
@@ -333,6 +350,20 @@ final class LlamaEngine {
         stats.generatedTokens = generated
         stats.decodeSeconds = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 - Double(genStart) / 1_000_000_000
         return (stats, visible)
+    }
+
+    /// 空跑一次 decode，把 Metal 库编译、graph reserve 这些一次性开销挪到加载阶段
+    func warmup() {
+        guard let ctx, let vocab else { return }
+        var token = llama_vocab_bos(vocab)
+        if token < 0 { token = llama_vocab_nl(vocab) }
+        if token < 0 { return }
+        var single = token
+        _ = llama_decode(ctx, llama_batch_get_one(&single, 1))
+        if let memory = llama_get_memory(ctx) {
+            llama_memory_clear(memory, false)
+        }
+        kvTokens = []
     }
 
     func resetContext() {

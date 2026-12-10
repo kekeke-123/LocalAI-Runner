@@ -57,7 +57,8 @@ struct ModelListView: View {
                         LabeledContent("量化", value: info.quantization)
                         LabeledContent("参数量", value: Self.params(info.parameterCount))
                         LabeledContent("上下文", value: "\(info.contextSize)")
-                        LabeledContent("GPU 层数", value: info.gpuLayers < 0 ? "全部（Metal）" : "\(info.gpuLayers)")
+                        LabeledContent("GPU 层数", value: info.gpuLayers < 0 ? "全部（\(info.compute)）" : "\(info.gpuLayers)（\(info.compute)）")
+                        LabeledContent("线程数", value: "\(info.threads)")
                     }
                 }
 

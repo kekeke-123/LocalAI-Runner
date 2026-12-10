@@ -19,13 +19,17 @@ struct SettingsView: View {
                     Toggle("全部层交给 GPU", isOn: Binding(
                         get: { store.settings.gpuLayers < 0 },
                         set: { store.settings.gpuLayers = $0 ? -1 : 0 }))
+                    Toggle("关闭思考（Qwen3 系列）", isOn: $store.settings.disableThinking)
+                    Stepper(value: $store.settings.threadCount, in: 2...8) {
+                        Text("线程数 \(store.settings.threadCount)")
+                    }
                     Stepper(value: $store.settings.maxTokens, in: 64...4096, step: 64) {
                         Text("单次最多输出 \(store.settings.maxTokens) token")
                     }
                 } header: {
                     Text("推理")
                 } footer: {
-                    Text("上下文越长占用内存越多。iOS 设备上 4096 通常够用；上下文和 GPU 设置改完需要重新加载模型。")
+                    Text("上下文越长占用内存越多，4096 通常够用。上下文、GPU 层数、线程数改完需要重新加载模型。关闭思考后会往用户消息末尾加 /no_think，0.8B 这类小模型建议一直开着，否则一句“你好”都能自省上百行。A14 上线程数 4 一般比 6 快。")
                 }
 
                 Section {
@@ -59,7 +63,8 @@ struct SettingsView: View {
                         LabeledContent("模型", value: info.title)
                         LabeledContent("量化", value: info.quantization)
                         LabeledContent("上下文", value: "\(info.contextSize)")
-                        LabeledContent("GPU 层数", value: info.gpuLayers < 0 ? "全部（Metal）" : "\(info.gpuLayers)")
+                        LabeledContent("GPU 层数", value: info.gpuLayers < 0 ? "全部（\(info.compute)）" : "\(info.gpuLayers)（\(info.compute)）")
+                        LabeledContent("线程数", value: "\(info.threads)")
                     }
                 }
 

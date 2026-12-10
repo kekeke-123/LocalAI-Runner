@@ -65,7 +65,9 @@ struct ChatView: View {
                         emptyState
                     }
                     ForEach(store.messages) { message in
-                        MessageRow(message: message, streaming: isStreaming(message))
+                        MessageRow(message: message,
+                                   streaming: isStreaming(message),
+                                   thinking: store.thinkingIDs.contains(message.id))
                             .id(message.id)
                     }
                     Color.clear.frame(height: 1).id("bottom")
@@ -186,27 +188,78 @@ struct ChatView: View {
 struct MessageRow: View {
     let message: ChatMessage
     let streaming: Bool
+    let thinking: Bool
+
+    @State private var showReasoning = false
 
     private var isUser: Bool { message.role == .user }
 
     var body: some View {
         HStack {
             if isUser { Spacer(minLength: 44) }
-            Text(message.text.isEmpty ? "…" : message.text)
-                .font(.system(size: 15))
-                .lineSpacing(4)
-                .textSelection(.enabled)
-                .foregroundStyle(isUser ? Color.black : Color(white: 0.93))
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
-                .background(
-                    RoundedRectangle(cornerRadius: 16)
-                        .fill(isUser
-                              ? Color(red: 0.49, green: 0.83, blue: 0.63)
-                              : Color(white: 0.13))
-                )
-                .opacity(streaming && message.text.isEmpty ? 0.5 : 1)
+
+            VStack(alignment: .leading, spacing: 8) {
+                if let reasoning = message.reasoning, !reasoning.isEmpty {
+                    reasoningBox(reasoning)
+                }
+
+                if !message.text.isEmpty {
+                    Text(message.text)
+                        .font(.system(size: 15))
+                        .lineSpacing(4)
+                        .textSelection(.enabled)
+                        .foregroundStyle(isUser ? Color.black : Color(white: 0.93))
+                } else if thinking {
+                    Text("思考中…")
+                        .font(.system(size: 14))
+                        .foregroundStyle(Color(white: 0.5))
+                } else if streaming {
+                    Text("…")
+                        .font(.system(size: 15))
+                        .foregroundStyle(Color(white: 0.5))
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(isUser
+                          ? Color(red: 0.49, green: 0.83, blue: 0.63)
+                          : Color(white: 0.13))
+            )
+
             if !isUser { Spacer(minLength: 24) }
+        }
+    }
+
+    private func reasoningBox(_ reasoning: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                showReasoning.toggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: showReasoning ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text(thinking ? "思考中 · \(reasoning.count) 字" : "思考过程 · \(reasoning.count) 字")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(Color(white: 0.55))
+            }
+            .buttonStyle(.plain)
+
+            if showReasoning {
+                Text(reasoning)
+                    .font(.system(size: 12))
+                    .lineSpacing(3)
+                    .foregroundStyle(Color(white: 0.55))
+                    .textSelection(.enabled)
+                    .padding(.leading, 14)
+                    .overlay(alignment: .leading) {
+                        Rectangle()
+                            .fill(Color(white: 0.22))
+                            .frame(width: 2)
+                    }
+            }
         }
     }
 }
