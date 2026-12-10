@@ -21,8 +21,11 @@ GitHub Actions 全自动，推 `main` 或手动 `workflow_dispatch`：
 1. 拉取 llama.cpp `v1.1.1`，用 CMake + Xcode 生成 iOS 工程，编 `llama` 静态库（arm64 / Metal）
 2. 所有 `.a` 用 `libtool` 合成 `libllama_all.a`
 3. `swiftc` 直接编译 `Sources/*.swift` 成 `LocalAI.app`（不走 xcodeproj，不需要签名）
-4. 组装 `Payload/` 打成 `dist/LocalAI-0.1.0(1)-unsigned.ipa`
+4. 组装 `Payload/` 打成 `dist/LocalAI-0.1.0-b1-unsigned.ipa`
 5. 产物推到 Actions Artifacts，同时发到 `ipa-latest` Release，可直接下载
+
+下载地址（每次构建自动覆盖）：
+`https://github.com/kekeke-123/LocalAI-Runner/releases/download/ipa-latest/LocalAI-0.1.0-b1-unsigned.ipa`
 
 本地 macOS 复现：
 

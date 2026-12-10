@@ -14,7 +14,7 @@ fi
 
 VERSION="$("$PB" -c "Print :CFBundleShortVersionString" "$APP/Info.plist")"
 BUILD_NUMBER="$("$PB" -c "Print :CFBundleVersion" "$APP/Info.plist")"
-NAME="LocalAI-${VERSION}(${BUILD_NUMBER})-unsigned.ipa"
+NAME="LocalAI-${VERSION}-b${BUILD_NUMBER}-unsigned.ipa"
 
 rm -rf "$DIST"
 mkdir -p "$DIST/Payload"
