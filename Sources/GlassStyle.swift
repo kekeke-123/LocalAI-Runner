@@ -32,7 +32,7 @@ struct AppBackground: View {
 extension View {
     /// iOS 26 走原生 Liquid Glass，旧系统退回到 ultraThinMaterial + 细描边
     @ViewBuilder
-    func glassSurface<S: Shape>(_ shape: S, tint: Color? = nil) -> some View {
+    func glassSurface<S: InsettableShape>(_ shape: S, tint: Color? = nil) -> some View {
         if #available(iOS 26.0, *) {
             if let tint {
                 self.glassEffect(.regular.tint(tint), in: shape)
