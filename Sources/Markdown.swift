@@ -203,6 +203,23 @@ enum MDBlock {
 
 enum MarkdownParser {
 
+    private final class Box {
+        let blocks: [MDBlock]
+        init(_ blocks: [MDBlock]) { self.blocks = blocks }
+    }
+
+    private static let cache = NSCache<NSString, Box>()
+
+    /// 带缓存，滚动和流式刷新时不会反复重解析
+    static func parseCached(_ text: String) -> [MDBlock] {
+        let key = text as NSString
+        if let hit = cache.object(forKey: key) { return hit.blocks }
+        let blocks = parse(text)
+        cache.countLimit = 80
+        cache.setObject(Box(blocks), forKey: key)
+        return blocks
+    }
+
     static func parse(_ text: String) -> [MDBlock] {
         var blocks: [MDBlock] = []
         var lines = text.components(separatedBy: "\n")
@@ -477,11 +494,20 @@ enum MarkdownInline {
 struct MarkdownView: View {
     let text: String
     var size: CGFloat = 15.5
+    var light: Bool = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(MarkdownParser.parse(text).enumerated()), id: \.offset) { _, block in
-                view(for: block)
+        if light {
+            // 流式阶段不做解析，避免每个 token 重建一次富文本
+            Text(MessageText.plainInline(text))
+                .font(.system(size: size))
+                .lineSpacing(5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(Array(MarkdownParser.parseCached(text).enumerated()), id: \.offset) { _, block in
+                    view(for: block)
+                }
             }
         }
     }

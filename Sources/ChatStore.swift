@@ -174,7 +174,7 @@ struct AppSettings: Codable {
     var systemPrompt: String = "你是一个运行在手机本地的助手。回答准确、直接，不啰嗦。"
     var autoLoadLastModel: Bool = true
     var disableThinking: Bool = true
-    var threadCount: Int = 4
+    var threadCount: Int = 6
     var batchSize: Int = 1024
     var kvQuantized: Bool = true
     var flashAttention: Bool = true
@@ -293,6 +293,15 @@ enum MessageText {
         return (answer, parsed.reasoning.isEmpty ? nil : parsed.reasoning)
     }
 
+    /// 流式阶段用的极简渲染：只去掉记号，不做任何解析
+    static func plainInline(_ text: String) -> String {
+        var out = text
+        for token in ["```", "**", "__", "`", "$$", "$", "###", "##", "#", "> ", "- ", "|", "---"] {
+            out = out.replacingOccurrences(of: token, with: "")
+        }
+        return out
+    }
+
     static func stripToolCalls(_ text: String) -> String {
         var out = text
         while let start = out.range(of: "<tool_call>"),
@@ -322,6 +331,12 @@ final class ChatStore: ObservableObject {
     @Published var errorMessage: String?
     @Published var loadedInfo: LoadedModelInfo?
     @Published var lastStats: GenerationStats?
+    private let streamLock = NSLock()
+    private var pendingChunks: [UUID: String] = [:]
+    private var flushScheduled = false
+    @Published var liveRate: Double = 0
+    private var genStart = Date()
+    private var genChars = 0
     @Published var input: String = ""
     @Published var attachments: [PendingAttachment] = []
     @Published var pulse = 0
@@ -657,6 +672,9 @@ final class ChatStore: ObservableObject {
         messages.append(placeholder)
 
         isGenerating = true
+        genStart = Date()
+        genChars = 0
+        liveRate = 0
         phase = .prefill
         prefillProgress = 0
         lastStats = nil
@@ -713,7 +731,7 @@ final class ChatStore: ObservableObject {
                     settings: sampling,
                     disableThinking: disableThinking,
                     onText: { chunk in
-                        DispatchQueue.main.async { self.append(chunk, to: assistantID) }
+                        self.enqueue(chunk, to: assistantID)
                     },
                     onPrefill: { done, total in
                         DispatchQueue.main.async {
@@ -786,6 +804,7 @@ final class ChatStore: ObservableObject {
     }
 
     private func beginToolRound(on id: UUID) {
+        flushStream()
         guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
         var message = messages[index]
         var buffer = message.raw ?? ""
@@ -813,6 +832,32 @@ final class ChatStore: ObservableObject {
         pulse &+= 1
     }
 
+        private func enqueue(_ chunk: String, to id: UUID) {
+        streamLock.lock()
+        pendingChunks[id, default: ""] += chunk
+        let needSchedule = !flushScheduled
+        if needSchedule { flushScheduled = true }
+        streamLock.unlock()
+
+        if needSchedule {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                self?.flushStream()
+            }
+        }
+    }
+
+    private func flushStream() {
+        streamLock.lock()
+        let batch = pendingChunks
+        pendingChunks.removeAll(keepingCapacity: true)
+        flushScheduled = false
+        streamLock.unlock()
+        guard !batch.isEmpty else { return }
+        for (id, chunk) in batch {
+            append(chunk, to: id)
+        }
+    }
+
     private func append(_ chunk: String, to id: UUID) {
         guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
         var message = messages[index]
@@ -829,6 +874,11 @@ final class ChatStore: ObservableObject {
             thinkingIDs.remove(id)
         }
         messages[index] = message
+
+        genChars += chunk.count
+        let elapsed = Date().timeIntervalSince(genStart)
+        if elapsed > 0.4 { liveRate = Double(genChars) / elapsed }
+
         let now = Date().timeIntervalSince1970
         if now - lastPulseTime > 0.09 {
             pulse &+= 1
@@ -837,6 +887,7 @@ final class ChatStore: ObservableObject {
     }
 
     private func finish(assistantID: UUID, stats: GenerationStats) {
+        flushStream()
         if let index = messages.firstIndex(where: { $0.id == assistantID }) {
             let raw = messages[index].raw ?? messages[index].text
             let cleaned = MessageText.clean(raw)
@@ -864,6 +915,7 @@ final class ChatStore: ObservableObject {
     }
 
     private func fail(assistantID: UUID, message: String) {
+        flushStream()
         if let index = messages.firstIndex(where: { $0.id == assistantID }) {
             messages[index].text = "生成失败：\(message)"
         }
@@ -1185,7 +1237,7 @@ final class ChatStore: ObservableObject {
         case .prefill:
             return "读取提示 \(Int(prefillProgress * 100))%"
         case .generating:
-            return "生成中 · 上下文 \(loadedInfo?.contextSize ?? 0)"
+            return String(format: "生成中 · %.0f 字/秒 · 上下文 %d", liveRate, loadedInfo?.contextSize ?? 0)
         case .idle:
             guard let stats = lastStats else {
                 guard let info = loadedInfo else { return "" }

@@ -158,7 +158,7 @@ final class LlamaEngine {
         let batch = Int32(max(64, min(batchSize, 2048)))
         cparams.n_ctx = UInt32(target)
         cparams.n_batch = UInt32(batch)
-        cparams.n_ubatch = UInt32(min(batch, 512))
+        cparams.n_ubatch = UInt32(batch)
         cparams.n_seq_max = 1
         let workerCount = Int32(max(1, min(8, threads)))
         threadCount = Int(workerCount)
@@ -233,7 +233,9 @@ final class LlamaEngine {
             if promptTokens.count <= budget { break }
             let keepSystem = !system.isEmpty
             if turns.count <= (keepSystem ? 2 : 1) || rounds > 32 { break }
-            turns.remove(at: keepSystem ? 1 : 0)
+            let start = keepSystem ? 1 : 0
+            let removeCount = min(2, turns.count - start - 1)
+            if removeCount <= 0 { turns.remove(at: start) } else { turns.removeSubrange(start..<(start + removeCount)) }
             rounds += 1
         }
 

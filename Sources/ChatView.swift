@@ -552,7 +552,7 @@ struct MessageRow: View {
                             .textSelection(.enabled)
                             .foregroundStyle(Palette.ink)
                     } else {
-                        MarkdownView(text: message.text, size: 15.5)
+                        MarkdownView(text: message.text, size: 15.5, light: streaming)
                             .foregroundStyle(Palette.ink.opacity(0.96))
                     }
                 } else if thinking {
