@@ -1,10 +1,14 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct ChatView: View {
     @EnvironmentObject private var store: ChatStore
     @State private var showModels = false
     @State private var showSettings = false
+    @State private var showSandbox = false
+    @State private var showImporter = false
+    @State private var previewImage: ImagePreviewItem?
 
     var body: some View {
         NavigationStack {
@@ -30,6 +34,12 @@ struct ChatView: View {
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     Button {
                         Haptics.tap()
+                        showSandbox = true
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    Button {
+                        Haptics.tap()
                         showModels = true
                     } label: {
                         Image(systemName: "cpu")
@@ -47,6 +57,22 @@ struct ChatView: View {
             }
             .sheet(isPresented: $showSettings) {
                 SettingsView().environmentObject(store)
+            }
+            .sheet(isPresented: $showSandbox) {
+                SandboxView().environmentObject(store)
+            }
+            .fileImporter(isPresented: $showImporter,
+                          allowedContentTypes: [.item],
+                          allowsMultipleSelection: true) { result in
+                switch result {
+                case .success(let urls):
+                    store.attachFiles(urls)
+                case .failure(let error):
+                    store.errorMessage = "选择文件失败：\(error.localizedDescription)"
+                }
+            }
+            .sheet(item: $previewImage) { item in
+                ImagePreviewView(path: item.id)
             }
             .alert("出错了", isPresented: Binding(
                 get: { store.errorMessage != nil },
@@ -73,7 +99,8 @@ struct ChatView: View {
                                    streaming: isStreaming(message),
                                    thinking: store.thinkingIDs.contains(message.id),
                                    isLast: message.id == store.messages.last?.id,
-                                   onRegenerate: store.canChat && !store.isGenerating ? { store.regenerate() } : nil)
+                                   onRegenerate: store.canChat && !store.isGenerating ? { store.regenerate() } : nil,
+                                   onImageTap: { previewImage = ImagePreviewItem(id: $0) })
                             .id(message.id)
                     }
                     Color.clear.frame(height: 1).id("bottom")
@@ -117,7 +144,7 @@ struct ChatView: View {
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(Palette.ink)
                 Text(store.canChat
-                     ? "全部推理由这台手机完成，不联网。直接提问。"
+                     ? "全部推理由这台手机完成，不联网。可以发文件让它读，也能让它写文件、画图。"
                      : "导入一个 GGUF 文件，或直接用内置模型。")
                     .font(.system(size: 14))
                     .foregroundStyle(Palette.inkDim)
@@ -125,20 +152,36 @@ struct ChatView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Button {
-                Haptics.tap()
-                showModels = true
-            } label: {
-                Text(store.canChat ? "管理模型" : "导入模型")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(Palette.ink)
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 11)
+            HStack(spacing: 10) {
+                Button {
+                    Haptics.tap()
+                    showModels = true
+                } label: {
+                    Text(store.canChat ? "管理模型" : "导入模型")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(Palette.ink)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 11)
+                }
+                .glassSurface(Capsule(), tint: Palette.accent.opacity(0.28))
+
+                if store.canChat {
+                    Button {
+                        Haptics.tap()
+                        showImporter = true
+                    } label: {
+                        Text("发文件")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(Palette.ink)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 11)
+                    }
+                    .glassSurface(Capsule())
+                }
             }
-            .glassSurface(Capsule(), tint: Palette.accent.opacity(0.28))
         }
         .frame(maxWidth: .infinity)
-        .padding(.top, 60)
+        .padding(.top, 56)
         .padding(.bottom, 20)
     }
 
@@ -157,7 +200,10 @@ struct ChatView: View {
     // MARK: - 输入区
 
     private var composer: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
+            if !store.attachments.isEmpty {
+                attachmentRow
+            }
             if let info = store.loadedInfo {
                 statusBar(info)
             }
@@ -168,23 +214,50 @@ struct ChatView: View {
         .padding(.bottom, 4)
     }
 
+    private var attachmentRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(store.attachments) { file in
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc")
+                            .font(.system(size: 10))
+                        Text(file.name)
+                            .font(.system(size: 11))
+                            .lineLimit(1)
+                        Button {
+                            store.removeAttachment(file.id)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                    }
+                    .foregroundStyle(Palette.inkDim)
+                    .padding(.leading, 10)
+                    .padding(.trailing, 8)
+                    .padding(.vertical, 6)
+                    .glassSurface(Capsule())
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+    }
+
     private func statusBar(_ info: LoadedModelInfo) -> some View {
-        HStack(spacing: 10) {
-            Text(info.quantization)
-            Text("·")
-            Text("\(info.contextSize) ctx")
+        HStack(spacing: 8) {
+            Text(info.kvText)
             if info.compute == "CPU" {
                 Text("·")
                 Text("CPU")
                     .foregroundStyle(Color(red: 0.96, green: 0.62, blue: 0.4))
             }
             Spacer(minLength: 0)
-            if store.isGenerating, store.phase == .generating {
+            if store.isGenerating {
                 Circle()
                     .fill(Palette.accent)
                     .frame(width: 5, height: 5)
             }
             Text(store.statusText)
+                .lineLimit(1)
                 .monospacedDigit()
         }
         .font(.system(size: 11))
@@ -208,6 +281,18 @@ struct ChatView: View {
 
     private var rowContent: some View {
         HStack(alignment: .bottom, spacing: 10) {
+            Button {
+                Haptics.tap()
+                showImporter = true
+            } label: {
+                Image(systemName: "paperclip")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(Palette.inkDim)
+                    .frame(width: 42, height: 42)
+            }
+            .glassSurface(Circle())
+            .disabled(!store.canChat)
+
             TextField("问点什么", text: $store.input, axis: .vertical)
                 .lineLimit(1...6)
                 .font(.system(size: 15.5))
@@ -236,7 +321,48 @@ struct ChatView: View {
     }
 
     private var activeSend: Bool {
-        store.canChat && !store.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        store.canChat && (!store.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.attachments.isEmpty)
+    }
+}
+
+struct ImagePreviewItem: Identifiable {
+    let id: String
+}
+
+struct ImagePreviewView: View {
+    let path: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let image = UIImage(contentsOfFile: Sandbox.shared.url(forRelative: path).path) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(12)
+            } else {
+                Text("图片读取失败")
+                    .foregroundStyle(Palette.inkDim)
+            }
+            VStack {
+                HStack {
+                    Spacer()
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(Palette.ink)
+                            .frame(width: 38, height: 38)
+                            .glassSurface(Circle())
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 8)
+                Spacer()
+            }
+        }
     }
 }
 
@@ -246,6 +372,7 @@ struct MessageRow: View {
     let thinking: Bool
     let isLast: Bool
     let onRegenerate: (() -> Void)?
+    let onImageTap: (String) -> Void
 
     @State private var showReasoning = false
 
@@ -260,6 +387,33 @@ struct MessageRow: View {
                     reasoningBox(reasoning)
                 }
 
+                if !message.toolRuns.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(message.toolRuns) { run in
+                            ToolChip(run: run)
+                        }
+                    }
+                }
+
+                if !message.imagePaths.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(message.imagePaths, id: \.self) { path in
+                            if let image = UIImage(contentsOfFile: Sandbox.shared.url(forRelative: path).path) {
+                                Image(uiImage: image)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(maxWidth: 230, maxHeight: 230)
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .strokeBorder(Palette.hairline, lineWidth: 0.7)
+                                    }
+                                    .onTapGesture { onImageTap(path) }
+                            }
+                        }
+                    }
+                }
+
                 if !message.text.isEmpty {
                     Text(message.text)
                         .font(.system(size: 15.5))
@@ -272,6 +426,24 @@ struct MessageRow: View {
                         .foregroundStyle(Palette.inkDim)
                 } else if streaming {
                     TypingDots()
+                }
+
+                if !message.attachments.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(message.attachments, id: \.self) { name in
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc.fill")
+                                    .font(.system(size: 9))
+                                Text(name)
+                                    .font(.system(size: 11))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(Palette.inkDim)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Palette.ink.opacity(0.06), in: Capsule())
+                        }
+                    }
                 }
             }
             .padding(.horizontal, isUser ? 16 : 0)
@@ -341,6 +513,58 @@ struct MessageRow: View {
                             .fill(Palette.hairline)
                             .frame(width: 2)
                     }
+            }
+        }
+    }
+}
+
+struct ToolChip: View {
+    let run: ToolRun
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: ToolRegistry.icon(for: run.name))
+                        .font(.system(size: 10, weight: .medium))
+                    Text(run.name)
+                        .font(.system(size: 11, weight: .medium))
+                    if !run.summary.isEmpty {
+                        Text(run.summary)
+                            .font(.system(size: 11))
+                            .lineLimit(1)
+                            .foregroundStyle(Palette.inkDim.opacity(0.8))
+                    }
+                    Spacer(minLength: 6)
+                    Text(String(format: "%.1fs", run.seconds))
+                        .font(.system(size: 9))
+                        .monospacedDigit()
+                        .foregroundStyle(Palette.inkDim.opacity(0.7))
+                    Image(systemName: run.ok ? "checkmark.circle" : "exclamationmark.circle")
+                        .font(.system(size: 10))
+                }
+                .foregroundStyle(run.ok ? Palette.inkDim : Color(red: 0.95, green: 0.62, blue: 0.45))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+            }
+            .buttonStyle(.plain)
+            .glassSurface(Capsule())
+
+            if expanded {
+                ScrollView(.vertical, showsIndicators: false) {
+                    Text(run.output)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Palette.inkDim)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                }
+                .frame(maxHeight: 200)
+                .background(Palette.ink.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
         }
     }

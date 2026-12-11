@@ -11,7 +11,12 @@ struct LocalAIApp: App {
                 .preferredColorScheme(.dark)
                 .onAppear { store.bootstrap() }
                 .onOpenURL { url in
-                    store.importModels([url])
+                    // gguf 当模型导入，其它文件丢进沙箱当附件
+                    if url.pathExtension.lowercased() == "gguf" {
+                        store.importModels([url])
+                    } else {
+                        store.attachFiles([url])
+                    }
                 }
         }
     }

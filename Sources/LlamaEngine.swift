@@ -60,6 +60,7 @@ final class LlamaEngine {
     private(set) var offloadedLayers: Int32 = 0
     private(set) var threadCount = 4
     private(set) var supportsThinkingSwitch = false
+    private(set) var kvCacheText = "KV f16"
 
     var isLoaded: Bool { ctx != nil }
 
@@ -85,9 +86,16 @@ final class LlamaEngine {
         quantization = ""
         parameterCount = 0
         offloadedLayers = 0
+        kvCacheText = "KV f16"
     }
 
-    func load(path: String, requestedContext: Int, gpuLayers: Int32, threads: Int) throws {
+    func load(path: String,
+              requestedContext: Int,
+              gpuLayers: Int32,
+              threads: Int,
+              batchSize: Int = 1024,
+              kvQuantized: Bool = true,
+              flashAttention: Bool = true) throws {
         shutdown()
 
         if !backendReady {
@@ -130,19 +138,23 @@ final class LlamaEngine {
         var cparams = llama_context_default_params()
         let ceiling = trainContextSize > 0 ? trainContextSize : requestedContext
         let target = max(512, min(requestedContext, ceiling))
+        let batch = Int32(max(64, min(batchSize, 2048)))
         cparams.n_ctx = UInt32(target)
-        cparams.n_batch = 512
-        cparams.n_ubatch = 512
+        cparams.n_batch = batch
+        cparams.n_ubatch = min(batch, 512)
         cparams.n_seq_max = 1
         let workerCount = Int32(max(1, min(8, threads)))
         threadCount = Int(workerCount)
         cparams.n_threads = workerCount
         cparams.n_threads_batch = workerCount
-        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO
+        cparams.flash_attn_type = flashAttention ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED
         cparams.offload_kqv = true
-        cparams.type_k = GGML_TYPE_F16
-        cparams.type_v = GGML_TYPE_F16
+        // Q8_0 的 KV cache 把注意力的内存带宽砍一半，A14 这种带宽吃紧的机器提升明显
+        let quantizedKV = kvQuantized && flashAttention
+        cparams.type_k = quantizedKV ? GGML_TYPE_Q8_0 : GGML_TYPE_F16
+        cparams.type_v = quantizedKV ? GGML_TYPE_Q8_0 : GGML_TYPE_F16
         cparams.no_perf = false
+        kvCacheText = quantizedKV ? "KV q8_0" : "KV f16"
 
         guard let created = llama_init_from_model(loaded, cparams) else {
             shutdown()
@@ -179,8 +191,10 @@ final class LlamaEngine {
         let system = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         var turns: [(role: String, content: String)] = []
         if !system.isEmpty { turns.append(("system", system)) }
-        for message in messages where !message.text.isEmpty {
-            turns.append((message.role.rawValue, message.text))
+        for message in messages {
+            let content = message.contentForPrompt
+            guard !content.isEmpty else { continue }
+            turns.append((message.role.rawValue, content))
         }
         guard !turns.isEmpty else { return (stats, "") }
 

@@ -1,6 +1,16 @@
 import Foundation
 import SwiftUI
 
+struct ToolRun: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var name: String
+    var summary: String
+    var output: String
+    var ok: Bool
+    var imagePath: String?
+    var seconds: Double = 0
+}
+
 struct ChatMessage: Identifiable, Codable, Equatable {
     enum Role: String, Codable {
         case system
@@ -10,12 +20,53 @@ struct ChatMessage: Identifiable, Codable, Equatable {
 
     var id = UUID()
     var role: Role
-    /// 展示用的正文（思考块已经被切走）
+    /// 展示用正文（思考块、tool_call 已经切走）
     var text: String
     /// 模型吐出的思考过程
     var reasoning: String?
-    /// 模型的原始输出，流式解析用
+    /// 模型原始输出，流式解析用
     var raw: String?
+    /// 真正发给模型的内容（带附件时比 text 长很多）
+    var promptText: String?
+    /// 附件文件名，仅用于展示
+    var attachments: [String] = []
+    /// 这一轮里模型调用过的工具
+    var toolRuns: [ToolRun] = []
+    /// 生成出来的图片（沙箱内相对路径）
+    var imagePaths: [String] = []
+
+    var contentForPrompt: String { promptText ?? text }
+
+    init(id: UUID = UUID(), role: Role, text: String) {
+        self.id = id
+        self.role = role
+        self.text = text
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, role, text, reasoning, raw, promptText, attachments, toolRuns, imagePaths
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? container.decode(UUID.self, forKey: .id)) ?? UUID()
+        role = (try? container.decode(Role.self, forKey: .role)) ?? .assistant
+        text = (try? container.decode(String.self, forKey: .text)) ?? ""
+        reasoning = try? container.decodeIfPresent(String.self, forKey: .reasoning)
+        raw = try? container.decodeIfPresent(String.self, forKey: .raw)
+        promptText = try? container.decodeIfPresent(String.self, forKey: .promptText)
+        attachments = (try? container.decodeIfPresent([String].self, forKey: .attachments)) ?? []
+        toolRuns = (try? container.decodeIfPresent([ToolRun].self, forKey: .toolRuns)) ?? []
+        imagePaths = (try? container.decodeIfPresent([String].self, forKey: .imagePaths)) ?? []
+    }
+}
+
+struct PendingAttachment: Identifiable, Equatable {
+    var id = UUID()
+    var name: String
+    var relativePath: String
+    var sizeText: String
+    var preview: String?
 }
 
 struct LocalModel: Identifiable, Hashable {
@@ -29,7 +80,7 @@ struct LocalModel: Identifiable, Hashable {
 }
 
 struct AppSettings: Codable {
-    var contextSize: Int = 4096
+    var contextSize: Int = 3072
     var gpuLayers: Int = -1
     var temperature: Double = 0.7
     var topK: Int = 40
@@ -41,6 +92,11 @@ struct AppSettings: Codable {
     var autoLoadLastModel: Bool = true
     var disableThinking: Bool = true
     var threadCount: Int = 4
+    var batchSize: Int = 1024
+    var kvQuantized: Bool = true
+    var flashAttention: Bool = true
+    var enableTools: Bool = true
+    var maxToolRounds: Int = 4
 
     var sampling: SamplingSettings {
         var value = SamplingSettings()
@@ -54,6 +110,36 @@ struct AppSettings: Codable {
     }
 
     static let storageKey = "app.settings.v1"
+
+    init() {}
+
+    enum CodingKeys: String, CodingKey {
+        case contextSize, gpuLayers, temperature, topK, topP, minP, repeatPenalty, maxTokens
+        case systemPrompt, autoLoadLastModel, disableThinking, threadCount
+        case batchSize, kvQuantized, flashAttention, enableTools, maxToolRounds
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let fallback = AppSettings()
+        contextSize = (try? container.decodeIfPresent(Int.self, forKey: .contextSize)) ?? fallback.contextSize
+        gpuLayers = (try? container.decodeIfPresent(Int.self, forKey: .gpuLayers)) ?? fallback.gpuLayers
+        temperature = (try? container.decodeIfPresent(Double.self, forKey: .temperature)) ?? fallback.temperature
+        topK = (try? container.decodeIfPresent(Int.self, forKey: .topK)) ?? fallback.topK
+        topP = (try? container.decodeIfPresent(Double.self, forKey: .topP)) ?? fallback.topP
+        minP = (try? container.decodeIfPresent(Double.self, forKey: .minP)) ?? fallback.minP
+        repeatPenalty = (try? container.decodeIfPresent(Double.self, forKey: .repeatPenalty)) ?? fallback.repeatPenalty
+        maxTokens = (try? container.decodeIfPresent(Int.self, forKey: .maxTokens)) ?? fallback.maxTokens
+        systemPrompt = (try? container.decodeIfPresent(String.self, forKey: .systemPrompt)) ?? fallback.systemPrompt
+        autoLoadLastModel = (try? container.decodeIfPresent(Bool.self, forKey: .autoLoadLastModel)) ?? fallback.autoLoadLastModel
+        disableThinking = (try? container.decodeIfPresent(Bool.self, forKey: .disableThinking)) ?? fallback.disableThinking
+        threadCount = (try? container.decodeIfPresent(Int.self, forKey: .threadCount)) ?? fallback.threadCount
+        batchSize = (try? container.decodeIfPresent(Int.self, forKey: .batchSize)) ?? fallback.batchSize
+        kvQuantized = (try? container.decodeIfPresent(Bool.self, forKey: .kvQuantized)) ?? fallback.kvQuantized
+        flashAttention = (try? container.decodeIfPresent(Bool.self, forKey: .flashAttention)) ?? fallback.flashAttention
+        enableTools = (try? container.decodeIfPresent(Bool.self, forKey: .enableTools)) ?? fallback.enableTools
+        maxToolRounds = (try? container.decodeIfPresent(Int.self, forKey: .maxToolRounds)) ?? fallback.maxToolRounds
+    }
 
     static func load() -> AppSettings {
         guard let data = UserDefaults.standard.data(forKey: storageKey),
@@ -100,12 +186,36 @@ struct LoadedModelInfo {
     var gpuLayers: Int
     var threads: Int
     var compute: String
+    var kvText: String
 }
 
 enum ChatPhase {
     case idle
     case prefill
     case generating
+}
+
+/// 把 tool_call 与思考块从可见文本里剥掉
+enum MessageText {
+    static func clean(_ raw: String) -> (text: String, reasoning: String?) {
+        let withoutTools = stripToolCalls(raw)
+        let parsed = ReasoningParser.parse(withoutTools)
+        let answer = parsed.answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (answer, parsed.reasoning.isEmpty ? nil : parsed.reasoning)
+    }
+
+    static func stripToolCalls(_ text: String) -> String {
+        var out = text
+        while let start = out.range(of: "<tool_call>"),
+              let end = out.range(of: "</tool_call>", range: start.upperBound..<out.endIndex) {
+            out.removeSubrange(start.lowerBound..<end.upperBound)
+        }
+        // 流式过程中尚未闭合的 tool_call 先别显示
+        if let start = out.range(of: "<tool_call>") {
+            out = String(out[..<start.lowerBound])
+        }
+        return out
+    }
 }
 
 /// @Published 状态只在主线程改，推理全部在 queue 上串行执行。
@@ -124,8 +234,10 @@ final class ChatStore: ObservableObject {
     @Published var loadedInfo: LoadedModelInfo?
     @Published var lastStats: GenerationStats?
     @Published var input: String = ""
+    @Published var attachments: [PendingAttachment] = []
     @Published var pulse = 0
     @Published var thinkingIDs: Set<UUID> = []
+    @Published var toolStatus: String?
     @Published var settings = AppSettings.load() {
         didSet { scheduleSettingsSave() }
     }
@@ -165,7 +277,6 @@ final class ChatStore: ObservableObject {
             loadModel(model)
             return
         }
-        // 没有历史选择时，优先用内置模型，省得用户还要手动点一次
         if let bundled = models.first(where: { $0.isBundled }) {
             loadModel(bundled)
         }
@@ -195,7 +306,6 @@ final class ChatStore: ObservableObject {
             }
         }
 
-        // 兜底：直接扫 .app/Models，避免 urls(forResourcesWithExtension:) 在某些打包方式下漏掉内置模型
         let bundleModels = Bundle.main.bundleURL.appendingPathComponent("Models", isDirectory: true)
         if let items = try? manager.contentsOfDirectory(at: bundleModels,
                                                         includingPropertiesForKeys: [.fileSizeKey],
@@ -210,7 +320,6 @@ final class ChatStore: ObservableObject {
         models = found.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    /// 拷贝在后台队列做，避免大文件导入时卡住界面
     func importModels(_ urls: [URL], autoLoad: Bool = true) {
         guard !isImporting else { return }
         let candidates = urls.filter { $0.pathExtension.lowercased() == "gguf" }
@@ -292,26 +401,35 @@ final class ChatStore: ObservableObject {
         let context = settings.contextSize
         let layers = Int32(settings.gpuLayers)
         let threads = settings.threadCount
+        let batch = settings.batchSize
+        let kvQuantized = settings.kvQuantized
+        let flashAttention = settings.flashAttention
         let path = model.url.path
         let engine = self.engine
 
         queue.async { [weak self] in
             do {
-                try engine.load(path: path, requestedContext: context, gpuLayers: layers, threads: threads)
+                try engine.load(path: path,
+                                requestedContext: context,
+                                gpuLayers: layers,
+                                threads: threads,
+                                batchSize: batch,
+                                kvQuantized: kvQuantized,
+                                flashAttention: flashAttention)
                 let info = LoadedModelInfo(title: engine.modelTitle,
                                            quantization: engine.quantization,
                                            parameterCount: engine.parameterCount,
                                            contextSize: engine.contextSize,
                                            gpuLayers: Int(engine.offloadedLayers),
                                            threads: engine.threadCount,
-                                           compute: engine.supportsGPU && layers != 0 ? "Metal" : "CPU")
+                                           compute: engine.supportsGPU && layers != 0 ? "Metal" : "CPU",
+                                           kvText: engine.kvCacheText)
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.loadedInfo = info
                     self.isLoadingModel = false
                     self.lastStats = nil
                     self.phase = .idle
-                    // 换模型后旧对话的上下文已经作废，一起清掉
                     self.messages = []
                     self.saveSession()
                     UserDefaults.standard.set(path, forKey: "lastModelPath")
@@ -345,78 +463,105 @@ final class ChatStore: ObservableObject {
 
     var canChat: Bool { loadedInfo != nil }
 
+    // MARK: - 附件
+
+    func attachFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var added: [PendingAttachment] = []
+            for url in urls {
+                do {
+                    let destination = try Sandbox.shared.importFile(from: url)
+                    let relative = Sandbox.shared.relativePath(of: destination)
+                    let size = Sandbox.shared.sizeText(of: destination)
+                    let preview = Self.previewText(of: destination)
+                    added.append(PendingAttachment(name: destination.lastPathComponent,
+                                                   relativePath: relative,
+                                                   sizeText: size,
+                                                   preview: preview))
+                } catch {
+                    let message = error.localizedDescription
+                    DispatchQueue.main.async { self?.errorMessage = "导入失败：\(message)" }
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.attachments.append(contentsOf: added)
+                if !added.isEmpty { Haptics.success() }
+            }
+        }
+    }
+
+    func removeAttachment(_ id: UUID) {
+        attachments.removeAll { $0.id == id }
+    }
+
+    private static func previewText(of url: URL) -> String? {
+        guard let text = try? Sandbox.shared.textContent(of: url) else { return nil }
+        let limit = 6000
+        guard text.count > limit else { return text }
+        return String(text.prefix(limit)) + "\n……（文件较长，已截取前 \(limit) 字符，完整内容请用 read_file 分页读取）"
+    }
+
     // MARK: - 对话
 
     func send() {
-        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !isGenerating, canChat else { return }
+        let typed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isGenerating, canChat else { return }
+        guard !typed.isEmpty || !attachments.isEmpty else { return }
+
+        let files = attachments
+        attachments = []
         input = ""
 
-        messages.append(ChatMessage(role: .user, text: text))
+        var promptText = typed
+        if !files.isEmpty {
+            var block = ""
+            for file in files {
+                if let preview = file.preview, !preview.isEmpty {
+                    block += "\n\n<file name=\"\(file.name)\">\n\(preview)\n</file>"
+                } else {
+                    block += "\n\n<file name=\"\(file.name)\" path=\"\(file.relativePath)\" note=\"二进制或过大，请用 read_file 读取\"/>"
+                }
+            }
+            if promptText.isEmpty {
+                promptText = "我发了这些文件：\(files.map(\.name).joined(separator: "、"))"
+            }
+            promptText += block
+        }
+
+        var user = ChatMessage(role: .user, text: typed.isEmpty ? "（已发送 \(files.count) 个文件）" : typed)
+        if !files.isEmpty {
+            user.promptText = promptText
+            user.attachments = files.map(\.name)
+        }
+        messages.append(user)
+
         let placeholder = ChatMessage(role: .assistant, text: "")
         messages.append(placeholder)
-        let assistantID = placeholder.id
-        let history = Array(messages.dropLast())
-        let system = settings.systemPrompt
-        let sampling = settings.sampling
-        let disableThinking = settings.disableThinking
-        let engine = self.engine
-        let cancellation = self.cancellation
 
         isGenerating = true
         phase = .prefill
         prefillProgress = 0
         lastStats = nil
+        toolStatus = nil
         cancellation.reset()
 
-        queue.async { [weak self] in
-            do {
-                let (stats, finalText) = try engine.generate(
-                    messages: history,
-                    systemPrompt: system,
-                    settings: sampling,
-                    disableThinking: disableThinking,
-                    onText: { chunk in
-                        DispatchQueue.main.async {
-                            self?.append(chunk, to: assistantID)
-                        }
-                    },
-                    onPrefill: { done, total in
-                        DispatchQueue.main.async {
-                            self?.prefillProgress = total > 0 ? Double(done) / Double(total) : 1
-                        }
-                    },
-                    onStarted: {
-                        DispatchQueue.main.async {
-                            self?.phase = .generating
-                        }
-                    },
-                    isCancelled: { cancellation.isCancelled })
-
-                DispatchQueue.main.async {
-                    self?.finish(assistantID: assistantID, text: finalText, stats: stats)
-                }
-            } catch {
-                let message = error.localizedDescription
-                DispatchQueue.main.async {
-                    self?.fail(assistantID: assistantID, message: message)
-                }
-            }
-        }
+        runRound(assistantID: placeholder.id, conversation: Array(messages.dropLast()), round: 0)
     }
 
     func stop() {
         cancellation.cancel()
     }
 
-    /// 丢掉最后一条回答，把上一句用户消息重发一遍
     func regenerate() {
         guard !isGenerating, canChat else { return }
         guard let lastUser = messages.lastIndex(where: { $0.role == .user }) else { return }
-        let text = messages[lastUser].text
+        let target = messages[lastUser]
         messages.removeSubrange(lastUser..<messages.count)
         thinkingIDs = []
-        input = text
+        input = target.text
+        attachments = []
         send()
     }
 
@@ -431,6 +576,116 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    // MARK: - 生成（含工具循环）
+
+    private func runRound(assistantID: UUID, conversation: [ChatMessage], round: Int) {
+        let engine = self.engine
+        let system = systemPromptWithTools()
+        let sampling = settings.sampling
+        let disableThinking = settings.disableThinking
+        let toolsEnabled = settings.enableTools
+        let maxRounds = settings.maxToolRounds
+        let cancellation = self.cancellation
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            do {
+                let (stats, raw) = try engine.generate(
+                    messages: conversation,
+                    systemPrompt: system,
+                    settings: sampling,
+                    disableThinking: disableThinking,
+                    onText: { chunk in
+                        DispatchQueue.main.async { self.append(chunk, to: assistantID) }
+                    },
+                    onPrefill: { done, total in
+                        DispatchQueue.main.async {
+                            self.prefillProgress = total > 0 ? Double(done) / Double(total) : 1
+                        }
+                    },
+                    onStarted: {
+                        DispatchQueue.main.async { self.phase = .generating }
+                    },
+                    isCancelled: { cancellation.isCancelled })
+
+                let calls = toolsEnabled ? ToolCallParser.extract(from: raw) : []
+                guard !calls.isEmpty, round < maxRounds, !cancellation.isCancelled else {
+                    DispatchQueue.main.async { self.finish(assistantID: assistantID, stats: stats) }
+                    return
+                }
+
+                var next = conversation
+                next.append(ChatMessage(role: .assistant, text: raw))
+
+                var results = ""
+                for call in calls {
+                    if cancellation.isCancelled { break }
+                    DispatchQueue.main.async { self.toolStatus = "\(call.name) \(call.summary)" }
+                    let started = Date()
+                    let result = ToolRegistry.execute(call)
+                    let seconds = Date().timeIntervalSince(started)
+                    DispatchQueue.main.async {
+                        self.recordTool(call: call, result: result, seconds: seconds, on: assistantID)
+                    }
+                    results += "<tool_result name=\"\(call.name)\">\n\(result.output)\n</tool_result>\n"
+                }
+
+                DispatchQueue.main.async {
+                    self.toolStatus = nil
+                    self.beginToolRound(on: assistantID)
+                }
+
+                if cancellation.isCancelled {
+                    DispatchQueue.main.async { self.finish(assistantID: assistantID, stats: stats) }
+                    return
+                }
+
+                next.append(ChatMessage(role: .user, text: results))
+                self.runRound(assistantID: assistantID, conversation: next, round: round + 1)
+            } catch {
+                let message = error.localizedDescription
+                DispatchQueue.main.async {
+                    self.fail(assistantID: assistantID, message: message)
+                }
+            }
+        }
+    }
+
+    private func systemPromptWithTools() -> String {
+        var prompt = settings.systemPrompt
+        if settings.enableTools {
+            prompt += "\n\n" + ToolRegistry.specs
+        }
+        return prompt
+    }
+
+    private func beginToolRound(on id: UUID) {
+        guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
+        var message = messages[index]
+        var buffer = message.raw ?? ""
+        if !buffer.isEmpty { buffer += "\n\n" }
+        message.raw = buffer
+        messages[index] = message
+        pulse &+= 1
+    }
+
+    private func recordTool(call: ToolCall, result: ToolResult, seconds: Double, on id: UUID) {
+        guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
+        var message = messages[index]
+        let run = ToolRun(name: call.name,
+                          summary: call.summary,
+                          output: result.output,
+                          ok: result.ok,
+                          imagePath: result.imagePath,
+                          seconds: seconds)
+        message.toolRuns.append(run)
+        if let path = result.imagePath, !message.imagePaths.contains(path) {
+            message.imagePaths.append(path)
+        }
+        messages[index] = message
+        pulse &+= 1
+    }
+
     private func append(_ chunk: String, to id: UUID) {
         guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
         var message = messages[index]
@@ -438,16 +693,15 @@ final class ChatStore: ObservableObject {
         buffer += chunk
         message.raw = buffer
 
-        let parsed = ReasoningParser.parse(buffer)
-        message.text = parsed.answer
-        message.reasoning = parsed.reasoning.isEmpty ? nil : parsed.reasoning
-        if parsed.isThinking {
+        let cleaned = MessageText.clean(buffer)
+        message.text = cleaned.text
+        message.reasoning = cleaned.reasoning
+        if cleaned.text.isEmpty, cleaned.reasoning == nil {
             thinkingIDs.insert(id)
         } else {
             thinkingIDs.remove(id)
         }
         messages[index] = message
-        // 滚动节流，别每个 token 都触发一次布局
         let now = Date().timeIntervalSince1970
         if now - lastPulseTime > 0.09 {
             pulse &+= 1
@@ -455,22 +709,31 @@ final class ChatStore: ObservableObject {
         }
     }
 
-    private func finish(assistantID: UUID, text: String, stats: GenerationStats) {
+    private func finish(assistantID: UUID, stats: GenerationStats) {
         if let index = messages.firstIndex(where: { $0.id == assistantID }) {
-            let parsed = ReasoningParser.parse(text)
-            var value = parsed.answer.trimmingCharacters(in: .whitespacesAndNewlines)
-            if value.isEmpty { value = "（没有生成内容）" }
+            let raw = messages[index].raw ?? messages[index].text
+            let cleaned = MessageText.clean(raw)
+            var value = cleaned.text
+            if value.isEmpty, messages[index].toolRuns.isEmpty { value = "（没有生成内容）" }
             messages[index].text = value
-            messages[index].raw = text
-            messages[index].reasoning = parsed.reasoning.isEmpty ? nil : parsed.reasoning
+            messages[index].raw = raw
+            messages[index].reasoning = cleaned.reasoning
+            // 让下一轮对话知道这一轮查过什么，追问时不用重复翻工具
+            let runs = messages[index].toolRuns
+            if !runs.isEmpty {
+                let names = runs.map { "\($0.name)(\($0.summary))" }.joined(separator: "、")
+                messages[index].promptText = value + "\n（本轮调用了工具：\(names)）"
+            }
         }
         thinkingIDs.remove(assistantID)
         lastStats = stats
         isGenerating = false
         phase = .idle
         prefillProgress = 0
+        toolStatus = nil
         pulse &+= 1
         saveSession()
+        Haptics.success()
     }
 
     private func fail(assistantID: UUID, message: String) {
@@ -481,6 +744,7 @@ final class ChatStore: ObservableObject {
         isGenerating = false
         phase = .idle
         prefillProgress = 0
+        toolStatus = nil
         pulse &+= 1
     }
 
@@ -506,14 +770,18 @@ final class ChatStore: ObservableObject {
     }
 
     var statusText: String {
+        if let toolStatus { return "工具 · \(toolStatus)" }
         switch phase {
         case .prefill:
             return "读取提示 \(Int(prefillProgress * 100))%"
         case .generating:
             return "生成中 · 上下文 \(loadedInfo?.contextSize ?? 0)"
         case .idle:
-            guard let stats = lastStats else { return "" }
-            return String(format: "%.1f tok/s", stats.tokensPerSecond) + " · 上下文 \(stats.contextTokens)"
+            guard let stats = lastStats else {
+                guard let info = loadedInfo else { return "" }
+                return "\(info.kvText) · 上下文 \(info.contextSize)"
+            }
+            return String(format: "%.1f tok/s · 上下文 %d", stats.tokensPerSecond, stats.contextTokens)
         }
     }
 }

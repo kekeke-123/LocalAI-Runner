@@ -4,6 +4,8 @@ struct SettingsView: View {
     @EnvironmentObject private var store: ChatStore
     @Environment(\.dismiss) private var dismiss
     @State private var needsReload = false
+    @State private var showSandbox = false
+    @State private var sandboxSummary = "—"
 
     private let contextOptions = [1024, 2048, 4096, 8192, 16384]
 
@@ -30,6 +32,38 @@ struct SettingsView: View {
                     Text("推理")
                 } footer: {
                     Text("上下文越长占用内存越多，4096 通常够用。上下文、GPU 层数、线程数改完需要重新加载模型。关闭思考后会往用户消息末尾加 /no_think，0.8B 这类小模型建议一直开着，否则一句“你好”都能自省上百行。A14 上线程数 4 一般比 6 快。")
+                }
+
+                Section {
+                    Stepper(value: $store.settings.batchSize, in: 128...2048, step: 128) {
+                        Text("批大小 \(store.settings.batchSize)")
+                    }
+                    Toggle("KV cache 量化（q8_0）", isOn: $store.settings.kvQuantized)
+                    Toggle("Flash Attention", isOn: $store.settings.flashAttention)
+                } header: {
+                    Text("速度")
+                } footer: {
+                    Text("KV 量化把注意力缓存压成 8 位，内存带宽省一半，A14 上解码通常快一截；它依赖 Flash Attention，关掉 FA 会自动退回 f16。批大小只影响长提示的预填充速度。这几项改完都要重新加载模型。")
+                }
+
+                Section {
+                    Toggle("允许模型调用工具", isOn: $store.settings.enableTools)
+                    Stepper(value: $store.settings.maxToolRounds, in: 0...8) {
+                        Text("最多工具轮次 \(store.settings.maxToolRounds)")
+                    }
+                    Button {
+                        showSandbox = true
+                    } label: {
+                        LabeledContent("沙箱文件", value: sandboxSummary)
+                    }
+                    Button("清空沙箱", role: .destructive) {
+                        try? Sandbox.shared.clearAll()
+                        refreshSandbox()
+                    }
+                } header: {
+                    Text("工具与沙箱")
+                } footer: {
+                    Text("开启后模型可以列目录、按行读文件（文本/代码/CSV/PDF）、写文件、正则搜索、删除文件，以及把 SVG 渲染成图片。全部在 App 沙箱内完成，不联网。小模型偶尔会无视格式，这时把轮次调低一点更省时间。")
                 }
 
                 Section {
@@ -91,7 +125,19 @@ struct SettingsView: View {
             }
             .onChange(of: store.settings.contextSize) { _ in needsReload = true }
             .onChange(of: store.settings.gpuLayers) { _ in needsReload = true }
+            .onChange(of: store.settings.batchSize) { _ in needsReload = true }
+            .onChange(of: store.settings.kvQuantized) { _ in needsReload = true }
+            .onChange(of: store.settings.flashAttention) { _ in needsReload = true }
+            .onAppear(perform: refreshSandbox)
+            .sheet(isPresented: $showSandbox) {
+                SandboxView().environmentObject(store).onDisappear(perform: refreshSandbox)
+            }
         }
+    }
+
+    private func refreshSandbox() {
+        let stats = Sandbox.shared.stats()
+        sandboxSummary = "\(stats.count) 个 · " + ByteCountFormatter.string(fromByteCount: stats.bytes, countStyle: .file)
     }
 
     private func valueSlider(title: String,
