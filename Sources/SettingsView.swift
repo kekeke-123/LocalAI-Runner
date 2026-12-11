@@ -99,6 +99,7 @@ struct SettingsView: View {
                         LabeledContent("上下文", value: "\(info.contextSize)")
                         LabeledContent("GPU 层数", value: info.gpuLayers < 0 ? "全部（\(info.compute)）" : "\(info.gpuLayers)（\(info.compute)）")
                         LabeledContent("线程数", value: "\(info.threads)")
+                        LabeledContent("后端", value: info.backend.isEmpty ? info.compute : info.backend)
                     }
                 }
 

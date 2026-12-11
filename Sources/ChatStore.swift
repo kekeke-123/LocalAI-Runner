@@ -187,6 +187,7 @@ struct LoadedModelInfo {
     var threads: Int
     var compute: String
     var kvText: String
+    var backend: String = ""
 }
 
 enum ChatPhase {
@@ -423,7 +424,8 @@ final class ChatStore: ObservableObject {
                                            gpuLayers: Int(engine.offloadedLayers),
                                            threads: engine.threadCount,
                                            compute: engine.supportsGPU && layers != 0 ? "Metal" : "CPU",
-                                           kvText: engine.kvCacheText)
+                                           kvText: engine.kvCacheText,
+                                           backend: engine.backendSummary)
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.loadedInfo = info

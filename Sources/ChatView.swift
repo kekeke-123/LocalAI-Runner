@@ -245,11 +245,9 @@ struct ChatView: View {
     private func statusBar(_ info: LoadedModelInfo) -> some View {
         HStack(spacing: 8) {
             Text(info.kvText)
-            if info.compute == "CPU" {
-                Text("·")
-                Text("CPU")
-                    .foregroundStyle(Color(red: 0.96, green: 0.62, blue: 0.4))
-            }
+            Text("·")
+            Text(info.compute)
+                .foregroundStyle(info.compute == "CPU" ? Color(red: 0.96, green: 0.62, blue: 0.4) : Palette.accent.opacity(0.85))
             Spacer(minLength: 0)
             if store.isGenerating {
                 Circle()

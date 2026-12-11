@@ -61,11 +61,27 @@ final class LlamaEngine {
     private(set) var threadCount = 4
     private(set) var supportsThinkingSwitch = false
     private(set) var kvCacheText = "KV f16"
+    private(set) var backendSummary = "CPU"
 
     var isLoaded: Bool { ctx != nil }
 
     deinit {
         shutdown()
+    }
+
+    /// 真正注册上的推理后端，用来确认 Metal 到底有没有生效
+    static func detectBackends() -> String {
+        let count = ggml_backend_dev_count()
+        guard count > 0 else { return "无" }
+        var names: [String] = []
+        var index = 0
+        while index < count {
+            if let device = ggml_backend_dev_get(index), let name = ggml_backend_dev_name(device) {
+                names.append(String(cString: name))
+            }
+            index += 1
+        }
+        return names.isEmpty ? "无" : names.joined(separator: " + ")
     }
 
     func shutdown() {
@@ -103,6 +119,7 @@ final class LlamaEngine {
             backendReady = true
         }
         supportsGPU = llama_supports_gpu_offload()
+        backendSummary = LlamaEngine.detectBackends()
 
         var mparams = llama_model_default_params()
         mparams.n_gpu_layers = gpuLayers
