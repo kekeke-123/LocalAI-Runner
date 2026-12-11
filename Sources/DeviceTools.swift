@@ -188,7 +188,8 @@ enum DeviceData {
 
     private static func requestContactsAccess(_ store: CNContactStore) -> Bool {
         let status = CNContactStore.authorizationStatus(for: .contacts)
-        if status == .authorized || status == .limited { return true }
+        if status == .authorized { return true }
+        if #available(iOS 18.0, *), status == .limited { return true }
         if status == .denied || status == .restricted { return false }
         let semaphore = DispatchSemaphore(value: 0)
         var granted = false
