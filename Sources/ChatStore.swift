@@ -648,7 +648,11 @@ final class ChatStore: ObservableObject {
             user.attachments = files.map(\.name)
         }
         messages.append(user)
+        startGeneration()
+    }
 
+    /// 从当前 messages 的最后一条用户消息接着生成（send / regenerate 共用）
+    private func startGeneration() {
         let placeholder = ChatMessage(role: .assistant, text: "")
         messages.append(placeholder)
 
@@ -657,6 +661,7 @@ final class ChatStore: ObservableObject {
         prefillProgress = 0
         lastStats = nil
         toolStatus = nil
+        saveSession()
         cancellation.reset()
 
         runRound(assistantID: placeholder.id, conversation: Array(messages.dropLast()), round: 0)
@@ -672,9 +677,9 @@ final class ChatStore: ObservableObject {
         let target = messages[lastUser]
         messages.removeSubrange(lastUser..<messages.count)
         thinkingIDs = []
-        input = target.text
-        attachments = []
-        send()
+        // 原样放回去，附件和 promptText 都不丢
+        messages.append(target)
+        startGeneration()
     }
 
     func clearConversation() {
@@ -984,7 +989,7 @@ final class ChatStore: ObservableObject {
         messages = []
         thinkingIDs = []
         pulse &+= 1
-        persistIndex()
+        saveSession()
         let engine = self.engine
         queue.async { engine.resetContext() }
     }
@@ -1072,10 +1077,53 @@ final class ChatStore: ObservableObject {
                 carried.promptText = "上一段对话的要点：\n" + finalSummary
                 self.messages = [carried]
                 self.thinkingIDs = []
-                self.persistIndex()
+                self.conversations[0].title = "承接：" + String(finalSummary.prefix(14))
+                self.saveSession()
                 self.queue.async { self.engine.resetContext() }
                 self.pulse &+= 1
             }
+        }
+    }
+
+    // MARK: - 导出
+
+    func exportMarkdown(_ id: UUID) -> URL? {
+        let list = id == activeConversationID ? messages : loadMessages(id)
+        guard !list.isEmpty else { return nil }
+        let meta = conversations.first { $0.id == id }
+        let title = meta?.title ?? "对话"
+
+        var markdown = "# \(title)\n\n"
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        markdown += "> 导出自 本地推理 \(formatter.string(from: Date()))\n\n"
+
+        for message in list {
+            switch message.role {
+            case .user:
+                markdown += "## 我\n\n\(message.text)\n\n"
+            case .assistant:
+                markdown += "## 助手\n\n\(message.text)\n\n"
+                if !message.toolRuns.isEmpty {
+                    let names = message.toolRuns.map { $0.name }.joined(separator: "、")
+                    markdown += "*调用了工具：\(names)*\n\n"
+                }
+            case .system:
+                markdown += "\(message.text)\n\n"
+            }
+        }
+
+        let safe = title.replacingOccurrences(of: "/", with: "-")
+        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Exports", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("\(safe).md")
+        do {
+            try markdown.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            errorMessage = "导出失败：\(error.localizedDescription)"
+            return nil
         }
     }
 

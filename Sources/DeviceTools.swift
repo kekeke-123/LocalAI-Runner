@@ -9,6 +9,7 @@ import CoreTelephony
 import AVFoundation
 import Network
 import NetworkExtension
+import EventKit
 
 /// 所有读手机数据的动作都收在这里。每个方法都会先检查授权，没授权就把话说明白，不硬来。
 enum DeviceData {
@@ -210,10 +211,84 @@ enum DeviceData {
 
     // MARK: - 照片
 
-    static func photos(limit: Int) -> String {
+    static func clipboard() -> String {
+        var text: String?
+        let read = { text = UIPasteboard.general.string }
+        if Thread.isMainThread { read() } else { DispatchQueue.main.sync(execute: read) }
+        guard let value = text, !value.isEmpty else { return "剪贴板是空的（或者不是文字）" }
+        return "剪贴板内容（\(value.count) 字）：\n" + (value.count > 2000 ? String(value.prefix(2000)) + "…" : value)
+    }
+
+    static func calendar(days: Int) -> String {
+        let store = EKEventStore()
+        guard requestCalendarAccess(store) else {
+            return "日历权限未开启。去 设置 → 本地推理 → 日历 打开后再试。"
+        }
+        let start = Calendar.current.startOfDay(for: Date())
+        let span = max(1, min(days, 60))
+        let end = Calendar.current.date(byAdding: .day, value: span, to: start) ?? Date()
+        let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
+        let events = store.events(matching: predicate).sorted { $0.startDate < $1.startDate }
+        guard !events.isEmpty else { return "接下来 \(span) 天没有日程" }
+
+        let dayFormatter = DateFormatter()
+        dayFormatter.dateFormat = "M月d日 EEE"
+        let timeFormatter = DateFormatter()
+        timeFormatter.dateFormat = "HH:mm"
+
+        var lines: [String] = []
+        for event in events.prefix(60) {
+            var line = dayFormatter.string(from: event.startDate) + " "
+            if event.isAllDay {
+                line += "全天"
+            } else {
+                line += timeFormatter.string(from: event.startDate) + "-" + timeFormatter.string(from: event.endDate)
+            }
+            line += " " + (event.title ?? "（无标题）")
+            if let location = event.location, !location.isEmpty { line += " @" + location }
+            if let name = event.calendar?.title { line += "（" + name + "）" }
+            lines.append(line)
+        }
+        return "接下来 \(span) 天共 \(events.count) 个日程：\n" + lines.joined(separator: "\n")
+    }
+
+    private static func requestCalendarAccess(_ store: EKEventStore) -> Bool {
+        if #available(iOS 17.0, *) {
+            switch EKEventStore.authorizationStatus(for: .event) {
+            case .fullAccess, .writeOnly:
+                return true
+            case .denied, .restricted:
+                return false
+            default:
+                break
+            }
+            let semaphore = DispatchSemaphore(value: 0)
+            var granted = false
+            store.requestFullAccessToEvents { ok, _ in
+                granted = ok
+                semaphore.signal()
+            }
+            _ = semaphore.wait(timeout: .now() + 60)
+            return granted
+        } else {
+            let status = EKEventStore.authorizationStatus(for: .event)
+            if status == .authorized { return true }
+            if status == .denied || status == .restricted { return false }
+            let semaphore = DispatchSemaphore(value: 0)
+            var granted = false
+            store.requestAccess(to: .event) { ok, _ in
+                granted = ok
+                semaphore.signal()
+            }
+            _ = semaphore.wait(timeout: .now() + 60)
+            return granted
+        }
+    }
+
+    static func photos(limit: Int, export: Bool = false) -> (text: String, paths: [String]) {
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         if status == .denied || status == .restricted {
-            return "相册权限未开启。去 设置 → 本地推理 → 照片 打开后再试。"
+            return ("相册权限未开启。去 设置 → 本地推理 → 照片 打开后再试。", [])
         }
         if status == .notDetermined {
             let semaphore = DispatchSemaphore(value: 0)
@@ -221,7 +296,7 @@ enum DeviceData {
             _ = semaphore.wait(timeout: .now() + 60)
             let after = PHPhotoLibrary.authorizationStatus(for: .readWrite)
             if after == .denied || after == .restricted {
-                return "相册权限被拒绝"
+                return ("相册权限被拒绝", [])
             }
         }
 
@@ -255,8 +330,41 @@ enum DeviceData {
             lines.append(line)
         }
 
-        if lines.isEmpty { return "相册里取不到资源（可能是空的或权限受限）" }
-        return "最近 \(lines.count) 个媒体：\n" + lines.joined(separator: "\n")
+        if lines.isEmpty { return ("相册里取不到资源（可能是空的或权限受限）", []) }
+
+        var paths: [String] = []
+        if export {
+            let manager = PHImageManager.default()
+            let count = min(assets.count, max(1, limit))
+            for index in 0..<count {
+                let asset = assets.object(at: index)
+                guard asset.mediaType == .image else { continue }
+                let options = PHImageRequestOptions()
+                options.isSynchronous = true
+                options.deliveryMode = .highQualityFormat
+                options.resizeMode = .exact
+                options.isNetworkAccessAllowed = true
+                var image: UIImage?
+                manager.requestImage(for: asset,
+                                     targetSize: CGSize(width: 768, height: 768),
+                                     contentMode: .aspectFit,
+                                     options: options) { result, _ in
+                    image = result
+                }
+                guard let data = image?.pngData() else { continue }
+                let name = "photo-\(index + 1)-" + String(Int(Date().timeIntervalSince1970)) + ".png"
+                if let url = try? Sandbox.shared.storePNG(data, name: name) {
+                    paths.append(Sandbox.shared.relativePath(of: url))
+                }
+            }
+            if !paths.isEmpty {
+                lines.append("")
+                lines.append("已导出可识别的图片：" + paths.joined(separator: "、"))
+                lines.append("需要看图里的文字就继续调用 ocr_image。")
+            }
+        }
+
+        return ("最近 \(lines.count) 个媒体：\n" + lines.joined(separator: "\n"), paths)
     }
 
     static func ocr(imagePath: String) -> String {

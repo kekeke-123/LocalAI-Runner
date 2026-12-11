@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ConversationListView: View {
     @EnvironmentObject private var store: ChatStore
@@ -6,6 +7,7 @@ struct ConversationListView: View {
 
     @State private var renaming: ConversationMeta?
     @State private var draftTitle = ""
+    @State private var shareItem: ShareItem?
 
     var body: some View {
         NavigationStack {
@@ -54,6 +56,22 @@ struct ConversationListView: View {
                 } footer: {
                     Text("长按助手回复 →「在新对话继续」，会把那段对话压成要点带到新对话里。")
                 }
+
+                Section("当前对话") {
+                    Button {
+                        if let url = store.exportMarkdown(store.activeConversationID) {
+                            shareItem = ShareItem(url: url)
+                        }
+                    } label: {
+                        Label("导出为 Markdown", systemImage: "square.and.arrow.up")
+                    }
+                    .disabled(store.messages.isEmpty)
+
+                    Button("清空当前对话", role: .destructive) {
+                        store.clearConversation()
+                    }
+                    .disabled(store.messages.isEmpty || store.isGenerating)
+                }
             }
             .navigationTitle("对话")
             .navigationBarTitleDisplayMode(.inline)
@@ -70,6 +88,9 @@ struct ConversationListView: View {
                     }
                     .disabled(store.isGenerating)
                 }
+            }
+            .sheet(item: $shareItem) { item in
+                ShareSheet(items: [item.url])
             }
             .alert("重命名", isPresented: Binding(
                 get: { renaming != nil },
@@ -97,4 +118,20 @@ struct ConversationListView: View {
         }
         return formatter.string(from: date)
     }
+}
+
+
+struct ShareItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

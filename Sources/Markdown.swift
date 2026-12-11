@@ -258,7 +258,8 @@ enum MarkdownParser {
             // 标题
             if trimmed.hasPrefix("#") {
                 let hashes = trimmed.prefix { $0 == "#" }.count
-                if hashes <= 6 {
+                let afterHashes = trimmed.dropFirst(hashes)
+                if hashes <= 6, afterHashes.isEmpty || afterHashes.hasPrefix(" ") {
                     let title = String(trimmed.dropFirst(hashes)).trimmingCharacters(in: .whitespaces)
                     if !title.isEmpty {
                         flushParagraph(&paragraph)

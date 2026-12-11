@@ -75,10 +75,9 @@ enum ToolCallParser {
     }
 
     private static func decode(_ json: String) -> ToolCall? {
-        guard let data = json.data(using: .utf8),
-              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return nil
-        }
+        var object = parseObject(json)
+        if object == nil { object = parseObject(repair(json)) }
+        guard let object else { return nil }
         guard let name = (object["name"] as? String)
                 ?? (object["tool"] as? String)
                 ?? (object["function"] as? String) else { return nil }
@@ -94,6 +93,33 @@ enum ToolCallParser {
             arguments = parsed
         }
         return ToolCall(name: name.lowercased().trimmingCharacters(in: .whitespaces), arguments: arguments)
+    }
+
+    private static func parseObject(_ json: String) -> [String: Any]? {
+        var body = json.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 只取最外层大括号，避免前后夹带解释文字
+        if let start = body.firstIndex(of: "{"), let end = body.lastIndex(of: "}"), start < end {
+            body = String(body[start...end])
+        }
+        guard let data = body.data(using: .utf8),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+        return object
+    }
+
+    /// 小模型经常多写逗号或者用单引号，尽量救一下
+    private static func repair(_ json: String) -> String {
+        var text = json
+        text = text.replacingOccurrences(of: ",}", with: "}")
+        text = text.replacingOccurrences(of: ",]", with: "]")
+        text = text.replacingOccurrences(of: "，", with: ",")
+        text = text.replacingOccurrences(of: "：", with: ":")
+        text = text.replacingOccurrences(of: "“", with: "\"")
+        text = text.replacingOccurrences(of: "”", with: "\"")
+        text = text.replacingOccurrences(of: "‘", with: "'")
+        text = text.replacingOccurrences(of: "’", with: "'")
+        return text
     }
 }
 
@@ -119,8 +145,10 @@ enum ToolRegistry {
         8. get_location {} 经纬度 + 反查到的地址
         9. read_contacts {"query":"张三","limit":20} 通讯录（query 空则按顺序列）
         10. scan_bluetooth {} 扫周边蓝牙设备
-        11. read_photos {"limit":20} 最近的照片和视频清单（时间、尺寸、时长、地点）
+        11. read_photos {"limit":10,"export":false} 最近的照片和视频清单；export=true 会把缩略图存进沙箱，再用 ocr_image 看图里文字
         12. read_wifi {} 当前网络类型和 Wi-Fi 名称
+        15. read_calendar {"days":7} 接下来的日程
+        16. read_clipboard {} 剪贴板文字
         13. ocr_image {"path":"images/gen-1.png"} 识别图片里的文字
         14. request_external_file {"hint":"想读什么文件"} 请用户手动挑一个沙箱外的文件
 
@@ -134,7 +162,7 @@ enum ToolRegistry {
     static func risk(of name: String) -> ToolRisk {
         switch name {
         case "get_location", "read_contacts", "scan_bluetooth", "read_photos",
-             "read_wifi", "request_external_file":
+             "read_wifi", "read_calendar", "request_external_file":
             return .high
         default:
             return .normal
@@ -148,6 +176,8 @@ enum ToolRegistry {
         case "scan_bluetooth": return "扫描周边蓝牙设备（需要蓝牙权限）"
         case "read_photos": return "读取相册里的照片和视频信息（需要相册权限）"
         case "read_wifi": return "读取当前网络和 Wi-Fi 名称"
+        case "read_calendar": return "读取接下来的日程（需要日历权限）"
+        case "read_clipboard": return "读取剪贴板里的文字"
         case "request_external_file": return "打开文件选择器，让你手动挑一个沙箱外的文件"
         case "ocr_image": return "识别图片中的文字"
         default: return "读取或写入沙箱内的文件"
@@ -169,6 +199,8 @@ enum ToolRegistry {
         case "read_photos": return "photo.on.rectangle"
         case "read_wifi": return "wifi"
         case "ocr_image": return "text.viewfinder"
+        case "read_calendar": return "calendar"
+        case "read_clipboard": return "doc.on.clipboard"
         case "request_external_file": return "folder.badge.questionmark"
         default: return "wrench.and.screwdriver"
         }
@@ -227,10 +259,19 @@ enum ToolRegistry {
 
             case "read_photos":
                 let limit = min(60, max(1, int(call, "limit") ?? 20))
-                return ToolResult(output: clip(DeviceData.photos(limit: limit)))
+                let export = bool(call, "export") ?? false
+                let result = DeviceData.photos(limit: limit, export: export)
+                return ToolResult(output: clip(result.text), imagePath: result.paths.first)
 
             case "read_wifi":
                 return ToolResult(output: clip(DeviceData.wifi()))
+
+            case "read_clipboard":
+                return ToolResult(output: clip(DeviceData.clipboard()))
+
+            case "read_calendar":
+                let days = min(60, max(1, int(call, "days") ?? 7))
+                return ToolResult(output: clip(DeviceData.calendar(days: days)))
 
             case "ocr_image":
                 let path = string(call, "path") ?? ""

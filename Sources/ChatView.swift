@@ -134,6 +134,8 @@ struct ChatView: View {
             .overlay {
                 if store.isLoadingModel {
                     loadingCard
+                } else if store.isSummarizing {
+                    summarizingCard
                 }
             }
             .onChange(of: store.pulse) { _ in
@@ -204,6 +206,18 @@ struct ChatView: View {
         .frame(maxWidth: .infinity)
         .padding(.top, 56)
         .padding(.bottom, 20)
+    }
+
+    private var summarizingCard: some View {
+        VStack(spacing: 12) {
+            ProgressView()
+            Text("正在把这段对话压成要点…")
+                .font(.system(size: 13))
+                .foregroundStyle(Palette.inkDim)
+        }
+        .padding(.horizontal, 26)
+        .padding(.vertical, 20)
+        .glassSurface(RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
 
     private var loadingCard: some View {

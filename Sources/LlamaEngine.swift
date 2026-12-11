@@ -217,7 +217,9 @@ final class LlamaEngine {
 
         // Qwen3 系列的软开关：在最后一条用户消息后加 /no_think，让它直接给结论
         if disableThinking, supportsThinkingSwitch,
-           let lastUser = turns.lastIndex(where: { $0.role == "user" }) {
+           let lastUser = turns.lastIndex(where: {
+               $0.role == "user" && !$0.content.hasPrefix("<tool_result")
+           }) {
             turns[lastUser].content += " /no_think"
         }
 

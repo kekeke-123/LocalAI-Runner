@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.0</string>
+	<string>0.4.0</string>
 	<key>CFBundleVersion</key>
-	<string>6</string>
+	<string>7</string>
 	<key>CFBundleSupportedPlatforms</key>
 	<array>
 		<string>iPhoneOS</string>
@@ -101,5 +101,9 @@
 	<string>读取照片和视频的时间和基本信息，用于回答相册相关问题。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>把生成的图片保存到相册（可选，不保存也可以）。</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>读取日程用于回答「我今天有什么安排」，日程只在本机处理。</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>读取日程用于回答「我今天有什么安排」，日程只在本机处理。</string>
 </dict>
 </plist>
