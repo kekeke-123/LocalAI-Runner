@@ -1,26 +1,26 @@
 import SwiftUI
+import UIKit
 
 struct ChatView: View {
     @EnvironmentObject private var store: ChatStore
     @State private var showModels = false
     @State private var showSettings = false
 
-    private let accent = Color(red: 0.49, green: 0.83, blue: 0.63)
-    private let canvas = Color(white: 0.07)
-
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
+            ZStack {
+                AppBackground()
                 transcript
-                Divider().overlay(Color(white: 0.16))
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
                 composer
             }
-            .background(canvas)
             .navigationTitle(store.currentModel?.name ?? "本地推理")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button {
+                        Haptics.tap()
                         store.clearConversation()
                     } label: {
                         Image(systemName: "square.and.pencil")
@@ -29,14 +29,16 @@ struct ChatView: View {
                 }
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     Button {
+                        Haptics.tap()
                         showModels = true
                     } label: {
                         Image(systemName: "cpu")
                     }
                     Button {
+                        Haptics.tap()
                         showSettings = true
                     } label: {
-                        Image(systemName: "slider.horizontal.3")
+                        Image(systemName: "ellipsis.circle")
                     }
                 }
             }
@@ -54,35 +56,45 @@ struct ChatView: View {
                 Text(store.errorMessage ?? "")
             }
         }
-        .tint(accent)
+        .tint(Palette.accent)
     }
+
+    // MARK: - 消息流
 
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 20) {
                     if store.messages.isEmpty {
                         emptyState
                     }
                     ForEach(store.messages) { message in
                         MessageRow(message: message,
                                    streaming: isStreaming(message),
-                                   thinking: store.thinkingIDs.contains(message.id))
+                                   thinking: store.thinkingIDs.contains(message.id),
+                                   isLast: message.id == store.messages.last?.id,
+                                   onRegenerate: store.canChat && !store.isGenerating ? { store.regenerate() } : nil)
                             .id(message.id)
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 14)
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
+                .padding(.bottom, 18)
             }
             .scrollDismissesKeyboard(.interactively)
             .overlay {
                 if store.isLoadingModel {
-                    loadingOverlay
+                    loadingCard
                 }
             }
             .onChange(of: store.pulse) { _ in
                 proxy.scrollTo("bottom", anchor: .bottom)
+            }
+            .onChange(of: store.messages.count) { _ in
+                withAnimation(.easeOut(duration: 0.18)) {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
             }
         }
     }
@@ -93,94 +105,137 @@ struct ChatView: View {
     }
 
     private var emptyState: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(store.canChat ? "模型已加载" : "还没有模型")
-                .font(.system(size: 22, weight: .semibold))
-                .foregroundStyle(.white)
-            Text(store.canChat
-                 ? "全部推理由本机完成，不会联网。直接提问即可。"
-                 : "导入一个 GGUF 模型文件后即可离线对话，模型只在设备上运行。")
-                .font(.system(size: 14))
-                .foregroundStyle(Color(white: 0.62))
-                .fixedSize(horizontal: false, vertical: true)
+        VStack(spacing: 18) {
+            Image(systemName: store.canChat ? "checkmark.seal" : "shippingbox")
+                .font(.system(size: 26, weight: .light))
+                .foregroundStyle(Palette.accent)
+                .frame(width: 64, height: 64)
+                .glassSurface(Circle())
+
+            VStack(spacing: 8) {
+                Text(store.canChat ? "准备就绪" : "还没有模型")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(Palette.ink)
+                Text(store.canChat
+                     ? "全部推理由这台手机完成，不联网。直接提问。"
+                     : "导入一个 GGUF 文件，或直接用内置模型。")
+                    .font(.system(size: 14))
+                    .foregroundStyle(Palette.inkDim)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             Button {
+                Haptics.tap()
                 showModels = true
             } label: {
                 Text(store.canChat ? "管理模型" : "导入模型")
                     .font(.system(size: 14, weight: .medium))
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
-                    .background(accent.opacity(0.16), in: Capsule())
-                    .foregroundStyle(accent)
+                    .foregroundStyle(Palette.ink)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 11)
             }
-            .padding(.top, 4)
+            .glassSurface(Capsule(), tint: Palette.accent.opacity(0.28))
         }
-        .padding(.top, 40)
-        .padding(.bottom, 10)
+        .frame(maxWidth: .infinity)
+        .padding(.top, 60)
+        .padding(.bottom, 20)
     }
 
-    private var loadingOverlay: some View {
-        VStack(spacing: 10) {
+    private var loadingCard: some View {
+        VStack(spacing: 12) {
             ProgressView()
             Text("正在加载模型")
                 .font(.system(size: 13))
-                .foregroundStyle(Color(white: 0.7))
+                .foregroundStyle(Palette.inkDim)
         }
-        .padding(24)
-        .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 16))
+        .padding(.horizontal, 28)
+        .padding(.vertical, 22)
+        .glassSurface(RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
+
+    // MARK: - 输入区
 
     private var composer: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             if let info = store.loadedInfo {
-                HStack(spacing: 8) {
-                    Text(info.quantization)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color(white: 0.16), in: RoundedRectangle(cornerRadius: 4))
-                    Text("\(info.contextSize) ctx")
-                    Spacer()
-                    Text(store.statusText)
-                }
-                .font(.system(size: 11))
-                .foregroundStyle(Color(white: 0.55))
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
+                statusBar(info)
             }
-
-            HStack(alignment: .bottom, spacing: 10) {
-                TextField("输入消息", text: $store.input, axis: .vertical)
-                    .lineLimit(1...6)
-                    .font(.system(size: 15))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 18))
-                    .disabled(!store.canChat)
-                    .submitLabel(.return)
-
-                Button {
-                    if store.isGenerating {
-                        store.stop()
-                    } else {
-                        store.send()
-                    }
-                } label: {
-                    Image(systemName: store.isGenerating ? "stop.fill" : "arrow.up")
-                        .font(.system(size: 15, weight: .bold))
-                        .frame(width: 38, height: 38)
-                        .background(canSend || store.isGenerating ? accent : Color(white: 0.2), in: Circle())
-                        .foregroundStyle(canSend || store.isGenerating ? Color.black : Color(white: 0.45))
-                }
-                .disabled(!store.isGenerating && !canSend)
-            }
-            .padding(.horizontal, 14)
-            .padding(.bottom, 10)
-            .padding(.top, store.loadedInfo == nil ? 10 : 0)
+            composerRow
         }
-        .background(canvas)
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 4)
     }
 
-    private var canSend: Bool {
+    private func statusBar(_ info: LoadedModelInfo) -> some View {
+        HStack(spacing: 10) {
+            Text(info.quantization)
+            Text("·")
+            Text("\(info.contextSize) ctx")
+            if info.compute == "CPU" {
+                Text("·")
+                Text("CPU")
+                    .foregroundStyle(Color(red: 0.96, green: 0.62, blue: 0.4))
+            }
+            Spacer(minLength: 0)
+            if store.isGenerating, store.phase == .generating {
+                Circle()
+                    .fill(Palette.accent)
+                    .frame(width: 5, height: 5)
+            }
+            Text(store.statusText)
+                .monospacedDigit()
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(Palette.inkDim)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .glassSurface(Capsule())
+        .padding(.horizontal, 4)
+    }
+
+    @ViewBuilder
+    private var composerRow: some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 14) {
+                rowContent
+            }
+        } else {
+            rowContent
+        }
+    }
+
+    private var rowContent: some View {
+        HStack(alignment: .bottom, spacing: 10) {
+            TextField("问点什么", text: $store.input, axis: .vertical)
+                .lineLimit(1...6)
+                .font(.system(size: 15.5))
+                .foregroundStyle(Palette.ink)
+                .padding(.horizontal, 17)
+                .padding(.vertical, 12)
+                .glassSurface(Capsule())
+                .disabled(!store.canChat)
+
+            Button {
+                Haptics.tap()
+                if store.isGenerating {
+                    store.stop()
+                } else {
+                    store.send()
+                }
+            } label: {
+                Image(systemName: store.isGenerating ? "stop.fill" : "arrow.up")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(activeSend || store.isGenerating ? Palette.ink : Palette.inkDim)
+                    .frame(width: 46, height: 46)
+            }
+            .glassSurface(Circle(), tint: activeSend || store.isGenerating ? Palette.accent.opacity(0.30) : nil)
+            .disabled(!store.isGenerating && !activeSend)
+        }
+    }
+
+    private var activeSend: Bool {
         store.canChat && !store.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
@@ -189,6 +244,8 @@ struct MessageRow: View {
     let message: ChatMessage
     let streaming: Bool
     let thinking: Bool
+    let isLast: Bool
+    let onRegenerate: (() -> Void)?
 
     @State private var showReasoning = false
 
@@ -196,70 +253,114 @@ struct MessageRow: View {
 
     var body: some View {
         HStack {
-            if isUser { Spacer(minLength: 44) }
+            if isUser { Spacer(minLength: 46) }
 
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 9) {
                 if let reasoning = message.reasoning, !reasoning.isEmpty {
                     reasoningBox(reasoning)
                 }
 
                 if !message.text.isEmpty {
                     Text(message.text)
-                        .font(.system(size: 15))
-                        .lineSpacing(4)
+                        .font(.system(size: 15.5))
+                        .lineSpacing(5)
                         .textSelection(.enabled)
-                        .foregroundStyle(isUser ? Color.black : Color(white: 0.93))
+                        .foregroundStyle(isUser ? Palette.ink : Palette.ink.opacity(0.96))
                 } else if thinking {
                     Text("思考中…")
                         .font(.system(size: 14))
-                        .foregroundStyle(Color(white: 0.5))
+                        .foregroundStyle(Palette.inkDim)
                 } else if streaming {
-                    Text("…")
-                        .font(.system(size: 15))
-                        .foregroundStyle(Color(white: 0.5))
+                    TypingDots()
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .background(
-                RoundedRectangle(cornerRadius: 16)
-                    .fill(isUser
-                          ? Color(red: 0.49, green: 0.83, blue: 0.63)
-                          : Color(white: 0.13))
-            )
+            .padding(.horizontal, isUser ? 16 : 0)
+            .padding(.vertical, isUser ? 11 : 0)
+            .background {
+                if isUser {
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .fill(Palette.accent.opacity(0.16))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .strokeBorder(Palette.accent.opacity(0.22), lineWidth: 0.8)
+                        }
+                }
+            }
+            .contextMenu {
+                if !message.text.isEmpty {
+                    Button {
+                        UIPasteboard.general.string = message.text
+                        Haptics.success()
+                    } label: {
+                        Label("复制", systemImage: "doc.on.doc")
+                    }
+                }
+                if isLast, !isUser, let onRegenerate {
+                    Button {
+                        onRegenerate()
+                    } label: {
+                        Label("重新生成", systemImage: "arrow.clockwise")
+                    }
+                }
+            }
 
-            if !isUser { Spacer(minLength: 24) }
+            if !isUser { Spacer(minLength: 0) }
         }
     }
 
     private func reasoningBox(_ reasoning: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 7) {
             Button {
-                showReasoning.toggle()
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showReasoning.toggle()
+                }
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: showReasoning ? "chevron.down" : "chevron.right")
+                    Image(systemName: "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
+                        .rotationEffect(.degrees(showReasoning ? 90 : 0))
                     Text(thinking ? "思考中 · \(reasoning.count) 字" : "思考过程 · \(reasoning.count) 字")
                         .font(.system(size: 11, weight: .medium))
                 }
-                .foregroundStyle(Color(white: 0.55))
+                .foregroundStyle(Palette.inkDim)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
             }
             .buttonStyle(.plain)
+            .glassSurface(Capsule())
 
             if showReasoning {
                 Text(reasoning)
-                    .font(.system(size: 12))
-                    .lineSpacing(3)
-                    .foregroundStyle(Color(white: 0.55))
+                    .font(.system(size: 12.5))
+                    .lineSpacing(3.5)
+                    .foregroundStyle(Palette.inkDim)
                     .textSelection(.enabled)
-                    .padding(.leading, 14)
+                    .padding(.leading, 12)
                     .overlay(alignment: .leading) {
-                        Rectangle()
-                            .fill(Color(white: 0.22))
+                        Capsule()
+                            .fill(Palette.hairline)
                             .frame(width: 2)
                     }
             }
         }
+    }
+}
+
+struct TypingDots: View {
+    @State private var animate = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(0..<3, id: \.self) { index in
+                Circle()
+                    .fill(Palette.inkDim)
+                    .frame(width: 5, height: 5)
+                    .opacity(animate ? 1 : 0.3)
+                    .animation(.easeInOut(duration: 0.55).repeatForever().delay(Double(index) * 0.16),
+                               value: animate)
+            }
+        }
+        .frame(height: 18)
+        .onAppear { animate = true }
     }
 }

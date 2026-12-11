@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 120
 
     steps:
@@ -22,7 +22,7 @@ jobs:
             third_party/llama.cpp
             build/llama-products
             build/lib
-          key: llama-${{ runner.os }}-v1.1.1-ios16-arm64
+          key: llama-${{ runner.os }}-xcode26-v1.1.1-ios16-arm64
 
       - name: 编译 llama.cpp（iOS arm64 + Metal）
         if: steps.llama-cache.outputs.cache-hit != 'true'

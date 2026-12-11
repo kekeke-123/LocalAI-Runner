@@ -409,6 +409,17 @@ final class ChatStore: ObservableObject {
         cancellation.cancel()
     }
 
+    /// 丢掉最后一条回答，把上一句用户消息重发一遍
+    func regenerate() {
+        guard !isGenerating, canChat else { return }
+        guard let lastUser = messages.lastIndex(where: { $0.role == .user }) else { return }
+        let text = messages[lastUser].text
+        messages.removeSubrange(lastUser..<messages.count)
+        thinkingIDs = []
+        input = text
+        send()
+    }
+
     func clearConversation() {
         guard !isGenerating else { return }
         messages = []
