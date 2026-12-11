@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct SettingsView: View {
     @EnvironmentObject private var store: ChatStore
@@ -6,6 +7,7 @@ struct SettingsView: View {
     @State private var needsReload = false
     @State private var showSandbox = false
     @State private var sandboxSummary = "—"
+    @State private var dataPermissionSummary = "查看"
 
     private let contextOptions = [1024, 2048, 4096, 8192, 16384]
 
@@ -47,6 +49,29 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Picker("工作模式", selection: $store.settings.agentMode) {
+                        ForEach(AgentMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Picker("授权方式", selection: $store.settings.permissionMode) {
+                        ForEach(PermissionMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+
+                    Text(store.settings.permissionMode.detail)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("模式")
+                } footer: {
+                    Text("对话模式：只聊天，不读文件、不碰手机数据、不调用任何工具。工作模式：可以调用工具。授权方式决定工具调用前要不要问你——「完全允许」也会在对话里留一行调用记录。")
+                }
+
+                Section {
                     Toggle("允许模型调用工具", isOn: $store.settings.enableTools)
                     Stepper(value: $store.settings.maxToolRounds, in: 0...8) {
                         Text("最多工具轮次 \(store.settings.maxToolRounds)")
@@ -64,6 +89,22 @@ struct SettingsView: View {
                     Text("工具与沙箱")
                 } footer: {
                     Text("开启后模型可以列目录、按行读文件（文本/代码/CSV/PDF）、写文件、正则搜索、删除文件，以及把 SVG 渲染成图片。全部在 App 沙箱内完成，不联网。小模型偶尔会无视格式，这时把轮次调低一点更省时间。")
+                }
+
+                Section {
+                    LabeledContent("定位", value: "按需询问")
+                    LabeledContent("通讯录", value: "按需询问")
+                    LabeledContent("照片", value: "按需询问")
+                    LabeledContent("蓝牙", value: "按需询问")
+                    Button("打开系统设置里本 App 的权限") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                } header: {
+                    Text("手机数据权限")
+                } footer: {
+                    Text("首次读取某一类数据时系统会弹授权框，拒绝后只能去系统设置里改。iOS 不允许 App 扫描「附近 Wi-Fi 列表」，所以这项只能拿到当前网络和 Wi-Fi 名称。")
                 }
 
                 Section {

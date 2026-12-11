@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.0</string>
+	<string>0.3.0</string>
 	<key>CFBundleVersion</key>
-	<string>5</string>
+	<string>6</string>
 	<key>CFBundleSupportedPlatforms</key>
 	<array>
 		<string>iPhoneOS</string>
@@ -91,5 +91,15 @@
 	<false/>
 	<key>DTPlatformName</key>
 	<string>iphoneos</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>用于回答「我在哪」这类问题，位置只在本机处理，不上传。</string>
+	<key>NSContactsUsageDescription</key>
+	<string>让本地模型按姓名查找联系人，数据不出手机。</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>扫描周边蓝牙设备，用于回答附近有什么设备。</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>读取照片和视频的时间和基本信息，用于回答相册相关问题。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>把生成的图片保存到相册（可选，不保存也可以）。</string>
 </dict>
 </plist>

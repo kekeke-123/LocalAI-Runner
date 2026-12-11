@@ -20,6 +20,11 @@ struct ToolCall {
     }
 }
 
+enum ToolRisk: String, Codable {
+    case normal
+    case high
+}
+
 struct ToolResult {
     var output: String
     var ok: Bool = true
@@ -96,21 +101,57 @@ enum ToolRegistry {
 
     static var specs: String {
         """
-        你有一个本地沙箱，可以用工具读写其中的文件。需要真实数据时必须先调用工具，不要凭空编造内容。
+        你有一个本地沙箱和一组手机数据工具。需要真实数据时必须先调用工具，绝不能编造。
         调用方式：原样输出下面这一行（不要加解释、不要用代码块包起来）：
         <tool_call>{"name":"read_file","arguments":{"path":"inbox/note.txt"}}</tool_call>
-        工具执行结果会以 <tool_result> 返回给你，然后你继续完成回答。
+        工具结果会以 <tool_result> 返回给你，然后你继续回答。一次可以输出多个 tool_call。
 
-        可用工具：
-        1. list_files {"path":".","recursive":false} 列出目录
-        2. read_file {"path":"inbox/a.txt","start_line":1,"line_count":200} 按行读文本/代码/CSV/PDF
-        3. write_file {"path":"notes/out.md","content":"...","mode":"overwrite"} 写文件，mode 可为 overwrite 或 append
-        4. search_files {"pattern":"关键词","path":"."} 全沙箱搜索（支持正则）
-        5. delete_file {"path":"tmp/x.txt"} 删除文件
-        6. render_image {"svg":"<svg viewBox=\\"0 0 512 512\\">…</svg>","width":512,"height":512} 把 SVG 渲染成图片
+        文件工具（沙箱内）：
+        1. list_files {"path":".","recursive":false}
+        2. read_file {"path":"inbox/a.txt","start_line":1,"line_count":200} 文本/代码/CSV/PDF
+        3. write_file {"path":"notes/out.md","content":"...","mode":"overwrite"}
+        4. search_files {"pattern":"关键词","path":"."}
+        5. delete_file {"path":"tmp/x.txt"}
+        6. render_image {"svg":"<svg viewBox=\\"0 0 512 512\\">…</svg>","width":512,"height":512}
 
-        规则：可以一次输出多个 tool_call；不需要工具就直接回答；回答里不要重复工具返回的原始全文。
+        手机数据（多数会先弹权限确认，被拒就别重试）：
+        7. device_status {} 电量、是否充电、是否插卡、机型、系统、网络、音频输出、空间、时间
+        8. get_location {} 经纬度 + 反查到的地址
+        9. read_contacts {"query":"张三","limit":20} 通讯录（query 空则按顺序列）
+        10. scan_bluetooth {} 扫周边蓝牙设备
+        11. read_photos {"limit":20} 最近的照片和视频清单（时间、尺寸、时长、地点）
+        12. read_wifi {} 当前网络类型和 Wi-Fi 名称
+        13. ocr_image {"path":"images/gen-1.png"} 识别图片里的文字
+        14. request_external_file {"hint":"想读什么文件"} 请用户手动挑一个沙箱外的文件
+
+        规则：不需要工具就直接回答；回答里不要重复工具返回的原始全文。
         """
+    }
+
+    /// 读取沙箱外文件需要用户亲手选，由 ChatStore 注入
+    static var externalFileRequester: ((String) -> URL?)?
+
+    static func risk(of name: String) -> ToolRisk {
+        switch name {
+        case "get_location", "read_contacts", "scan_bluetooth", "read_photos",
+             "read_wifi", "request_external_file":
+            return .high
+        default:
+            return .normal
+        }
+    }
+
+    static func description(of name: String) -> String {
+        switch name {
+        case "get_location": return "读取你的定位和地址（需要定位权限）"
+        case "read_contacts": return "读取通讯录条目（需要通讯录权限）"
+        case "scan_bluetooth": return "扫描周边蓝牙设备（需要蓝牙权限）"
+        case "read_photos": return "读取相册里的照片和视频信息（需要相册权限）"
+        case "read_wifi": return "读取当前网络和 Wi-Fi 名称"
+        case "request_external_file": return "打开文件选择器，让你手动挑一个沙箱外的文件"
+        case "ocr_image": return "识别图片中的文字"
+        default: return "读取或写入沙箱内的文件"
+        }
     }
 
     static func icon(for name: String) -> String {
@@ -121,6 +162,14 @@ enum ToolRegistry {
         case "search_files": return "magnifyingglass"
         case "delete_file": return "trash"
         case "render_image": return "photo"
+        case "device_status": return "iphone"
+        case "get_location": return "location"
+        case "read_contacts": return "person.crop.circle"
+        case "scan_bluetooth": return "dot.radiowaves.left.and.right"
+        case "read_photos": return "photo.on.rectangle"
+        case "read_wifi": return "wifi"
+        case "ocr_image": return "text.viewfinder"
+        case "request_external_file": return "folder.badge.questionmark"
         default: return "wrench.and.screwdriver"
         }
     }
@@ -162,10 +211,57 @@ enum ToolRegistry {
             case "render_image":
                 return renderImage(call)
 
+            case "device_status":
+                return ToolResult(output: clip(DeviceData.status()))
+
+            case "get_location":
+                return ToolResult(output: clip(DeviceData.location()))
+
+            case "read_contacts":
+                let query = string(call, "query") ?? string(call, "name") ?? ""
+                let limit = min(60, max(1, int(call, "limit") ?? 20))
+                return ToolResult(output: clip(DeviceData.contacts(query: query, limit: limit)))
+
+            case "scan_bluetooth":
+                return ToolResult(output: clip(DeviceData.bluetoothScan(seconds: 5)))
+
+            case "read_photos":
+                let limit = min(60, max(1, int(call, "limit") ?? 20))
+                return ToolResult(output: clip(DeviceData.photos(limit: limit)))
+
+            case "read_wifi":
+                return ToolResult(output: clip(DeviceData.wifi()))
+
+            case "ocr_image":
+                let path = string(call, "path") ?? ""
+                guard !path.isEmpty else { return ToolResult(output: "缺少 path 参数", ok: false) }
+                return ToolResult(output: clip(DeviceData.ocr(imagePath: path)))
+
+            case "request_external_file":
+                return requestExternalFile(call)
+
             default:
                 return ToolResult(output: "未知工具 \(call.name)。可用：list_files / read_file / write_file / search_files / delete_file / render_image",
                                   ok: false)
             }
+        } catch {
+            return ToolResult(output: error.localizedDescription, ok: false)
+        }
+    }
+
+    private static func requestExternalFile(_ call: ToolCall) -> ToolResult {
+        guard let requester = externalFileRequester else {
+            return ToolResult(output: "文件选择器不可用", ok: false)
+        }
+        let hint = string(call, "hint") ?? string(call, "reason") ?? ""
+        guard let url = requester(hint) else {
+            return ToolResult(output: "用户取消了文件选择", ok: false)
+        }
+        do {
+            let destination = try Sandbox.shared.importFile(from: url)
+            let relative = Sandbox.shared.relativePath(of: destination)
+            let text = try Sandbox.shared.read(path: relative, startLine: 1, lineCount: 200)
+            return ToolResult(output: clip("已导入到 \(relative)\n" + text))
         } catch {
             return ToolResult(output: error.localizedDescription, ok: false)
         }

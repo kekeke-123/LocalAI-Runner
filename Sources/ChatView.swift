@@ -7,6 +7,7 @@ struct ChatView: View {
     @State private var showModels = false
     @State private var showSettings = false
     @State private var showSandbox = false
+    @State private var showConversations = false
     @State private var showImporter = false
     @State private var previewImage: ImagePreviewItem?
 
@@ -25,28 +26,34 @@ struct ChatView: View {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button {
                         Haptics.tap()
-                        store.clearConversation()
+                        showConversations = true
                     } label: {
-                        Image(systemName: "square.and.pencil")
+                        Image(systemName: "bubble.left.and.bubble.right")
                     }
-                    .disabled(!store.canChat)
                 }
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     Button {
                         Haptics.tap()
-                        showSandbox = true
+                        store.newConversation()
                     } label: {
-                        Image(systemName: "folder")
+                        Image(systemName: "square.and.pencil")
                     }
+                    .disabled(!store.canChat || store.isGenerating)
                     Button {
                         Haptics.tap()
                         showModels = true
                     } label: {
                         Image(systemName: "cpu")
                     }
-                    Button {
-                        Haptics.tap()
-                        showSettings = true
+                    Menu {
+                        Button {
+                            store.settings.agentMode = store.settings.agentMode == .work ? .chat : .work
+                        } label: {
+                            Label(store.settings.agentMode == .work ? "切到对话模式" : "切到工作模式",
+                                  systemImage: store.settings.agentMode == .work ? "bubble.left" : "hammer")
+                        }
+                        Button { showSandbox = true } label: { Label("沙箱文件", systemImage: "folder") }
+                        Button { showSettings = true } label: { Label("设置", systemImage: "slider.horizontal.3") }
                     } label: {
                         Image(systemName: "ellipsis.circle")
                     }
@@ -58,6 +65,19 @@ struct ChatView: View {
             .sheet(isPresented: $showSettings) {
                 SettingsView().environmentObject(store)
             }
+            .sheet(isPresented: $showConversations) {
+                ConversationListView().environmentObject(store)
+            }
+            .fileImporter(isPresented: Binding(
+                get: { store.externalFilePrompt != nil },
+                set: { if !$0 { store.resolveExternalFile(nil) } }),
+                          allowedContentTypes: [.item]) { result in
+                switch result {
+                case .success(let url): store.resolveExternalFile(url)
+                case .failure: store.resolveExternalFile(nil)
+                }
+            }
+            .overlay { approvalOverlay }
             .sheet(isPresented: $showSandbox) {
                 SandboxView().environmentObject(store)
             }
@@ -100,6 +120,7 @@ struct ChatView: View {
                                    thinking: store.thinkingIDs.contains(message.id),
                                    isLast: message.id == store.messages.last?.id,
                                    onRegenerate: store.canChat && !store.isGenerating ? { store.regenerate() } : nil,
+                                   onContinue: { store.continueInNewConversation(from: message.id) },
                                    onImageTap: { previewImage = ImagePreviewItem(id: $0) })
                             .id(message.id)
                     }
@@ -204,6 +225,7 @@ struct ChatView: View {
             if !store.attachments.isEmpty {
                 attachmentRow
             }
+            modeBar
             if let info = store.loadedInfo {
                 statusBar(info)
             }
@@ -212,6 +234,101 @@ struct ChatView: View {
         .padding(.horizontal, 16)
         .padding(.top, 6)
         .padding(.bottom, 4)
+    }
+
+    private var modeBar: some View {
+        HStack(spacing: 6) {
+            ForEach(AgentMode.allCases) { mode in
+                Button {
+                    Haptics.tap()
+                    store.settings.agentMode = mode
+                } label: {
+                    Text(mode.title)
+                        .font(.system(size: 11.5, weight: store.settings.agentMode == mode ? .semibold : .regular))
+                        .foregroundStyle(store.settings.agentMode == mode ? Palette.ink : Palette.inkDim)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 5)
+                }
+                .buttonStyle(.plain)
+                .glassSurface(Capsule(), tint: store.settings.agentMode == mode ? Palette.accent.opacity(0.26) : nil)
+            }
+            Spacer(minLength: 0)
+            Text(store.settings.agentMode == .work
+                 ? "权限：" + store.settings.permissionMode.title
+                 : "不调用任何工具")
+                .font(.system(size: 10.5))
+                .foregroundStyle(Palette.inkDim.opacity(0.85))
+        }
+        .padding(.horizontal, 4)
+    }
+
+    @ViewBuilder
+    private var approvalOverlay: some View {
+        if let request = store.pendingApproval {
+            ZStack {
+                Color.black.opacity(0.5).ignoresSafeArea()
+                VStack(alignment: .leading, spacing: 13) {
+                    HStack(spacing: 8) {
+                        Image(systemName: ToolRegistry.icon(for: request.tool))
+                            .font(.system(size: 13))
+                        Text(request.tool)
+                            .font(.system(size: 14, weight: .semibold))
+                        Spacer()
+                        if request.risk == .high {
+                            Text("高危")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(Color(red: 0.98, green: 0.72, blue: 0.56))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color(red: 0.95, green: 0.55, blue: 0.4).opacity(0.22), in: Capsule())
+                        }
+                    }
+                    .foregroundStyle(Palette.ink)
+
+                    Text(request.detail)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Palette.inkDim)
+
+                    if !request.summary.isEmpty {
+                        Text(request.summary)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(Palette.inkDim.opacity(0.75))
+                            .lineLimit(2)
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            Haptics.tap()
+                            store.denyPendingTool()
+                        } label: {
+                            Text("拒绝")
+                                .font(.system(size: 14))
+                                .foregroundStyle(Palette.inkDim)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                        }
+                        .glassSurface(Capsule())
+
+                        Button {
+                            Haptics.tap()
+                            store.approvePendingTool()
+                        } label: {
+                            Text("允许")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(Palette.ink)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                        }
+                        .glassSurface(Capsule(), tint: Palette.accent.opacity(0.3))
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(18)
+                .glassSurface(RoundedRectangle(cornerRadius: 26, style: .continuous))
+                .padding(.horizontal, 34)
+            }
+            .transition(.opacity)
+        }
     }
 
     private var attachmentRow: some View {
@@ -370,6 +487,7 @@ struct MessageRow: View {
     let thinking: Bool
     let isLast: Bool
     let onRegenerate: (() -> Void)?
+    let onContinue: () -> Void
     let onImageTap: (String) -> Void
 
     @State private var showReasoning = false
@@ -413,11 +531,16 @@ struct MessageRow: View {
                 }
 
                 if !message.text.isEmpty {
-                    Text(message.text)
-                        .font(.system(size: 15.5))
-                        .lineSpacing(5)
-                        .textSelection(.enabled)
-                        .foregroundStyle(isUser ? Palette.ink : Palette.ink.opacity(0.96))
+                    if isUser {
+                        Text(message.text)
+                            .font(.system(size: 15.5))
+                            .lineSpacing(5)
+                            .textSelection(.enabled)
+                            .foregroundStyle(Palette.ink)
+                    } else {
+                        MarkdownView(text: message.text, size: 15.5)
+                            .foregroundStyle(Palette.ink.opacity(0.96))
+                    }
                 } else if thinking {
                     Text("思考中…")
                         .font(.system(size: 14))
@@ -463,6 +586,13 @@ struct MessageRow: View {
                         Haptics.success()
                     } label: {
                         Label("复制", systemImage: "doc.on.doc")
+                    }
+                }
+                if !isUser {
+                    Button {
+                        onContinue()
+                    } label: {
+                        Label("在新对话继续", systemImage: "arrow.triangle.branch")
                     }
                 }
                 if isLast, !isUser, let onRegenerate {
@@ -539,6 +669,11 @@ struct ToolChip: View {
                             .foregroundStyle(Palette.inkDim.opacity(0.8))
                     }
                     Spacer(minLength: 6)
+                    if run.auto {
+                        Text("自动")
+                            .font(.system(size: 8.5))
+                            .foregroundStyle(Palette.inkDim.opacity(0.6))
+                    }
                     Text(String(format: "%.1fs", run.seconds))
                         .font(.system(size: 9))
                         .monospacedDigit()

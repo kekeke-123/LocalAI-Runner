@@ -9,6 +9,36 @@ struct ToolRun: Identifiable, Codable, Equatable {
     var ok: Bool
     var imagePath: String?
     var seconds: Double = 0
+    /// 是否由权限模式自动放行
+    var auto: Bool = true
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, summary, output, ok, imagePath, seconds, auto
+    }
+
+    init(id: UUID = UUID(), name: String, summary: String, output: String,
+         ok: Bool, imagePath: String?, seconds: Double, auto: Bool = true) {
+        self.id = id
+        self.name = name
+        self.summary = summary
+        self.output = output
+        self.ok = ok
+        self.imagePath = imagePath
+        self.seconds = seconds
+        self.auto = auto
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? container.decode(UUID.self, forKey: .id)) ?? UUID()
+        name = (try? container.decode(String.self, forKey: .name)) ?? ""
+        summary = (try? container.decode(String.self, forKey: .summary)) ?? ""
+        output = (try? container.decode(String.self, forKey: .output)) ?? ""
+        ok = (try? container.decode(Bool.self, forKey: .ok)) ?? true
+        imagePath = try? container.decodeIfPresent(String.self, forKey: .imagePath)
+        seconds = (try? container.decode(Double.self, forKey: .seconds)) ?? 0
+        auto = (try? container.decodeIfPresent(Bool.self, forKey: .auto)) ?? true
+    }
 }
 
 struct ChatMessage: Identifiable, Codable, Equatable {
@@ -61,6 +91,59 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     }
 }
 
+/// 对话 / 工作：对话模式下完全不碰工具和权限
+enum AgentMode: String, Codable, CaseIterable, Identifiable {
+    case chat
+    case work
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .chat: return "对话"
+        case .work: return "工作"
+        }
+    }
+}
+
+/// 工具授权策略
+enum PermissionMode: String, Codable, CaseIterable, Identifiable {
+    case allowAll
+    case highRiskOnly
+    case alwaysAsk
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .allowAll: return "完全允许"
+        case .highRiskOnly: return "高危提示"
+        case .alwaysAsk: return "所有提示"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .allowAll: return "任何权限都直接放行，对话里仍会显示一行调用记录"
+        case .highRiskOnly: return "只有定位、通讯录、相册、蓝牙这类高危读取才问你"
+        case .alwaysAsk: return "每次调用工具都要你点同意"
+        }
+    }
+}
+
+struct ConversationMeta: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var title: String = "新对话"
+    var updatedAt: Date = Date()
+    var messageCount: Int = 0
+}
+
+struct ApprovalRequest: Identifiable {
+    let id = UUID()
+    let tool: String
+    let summary: String
+    let risk: ToolRisk
+    let detail: String
+}
+
 struct PendingAttachment: Identifiable, Equatable {
     var id = UUID()
     var name: String
@@ -97,6 +180,8 @@ struct AppSettings: Codable {
     var flashAttention: Bool = true
     var enableTools: Bool = true
     var maxToolRounds: Int = 4
+    var agentMode: AgentMode = .work
+    var permissionMode: PermissionMode = .highRiskOnly
 
     var sampling: SamplingSettings {
         var value = SamplingSettings()
@@ -117,6 +202,7 @@ struct AppSettings: Codable {
         case contextSize, gpuLayers, temperature, topK, topP, minP, repeatPenalty, maxTokens
         case systemPrompt, autoLoadLastModel, disableThinking, threadCount
         case batchSize, kvQuantized, flashAttention, enableTools, maxToolRounds
+        case agentMode, permissionMode
     }
 
     init(from decoder: Decoder) throws {
@@ -139,6 +225,8 @@ struct AppSettings: Codable {
         flashAttention = (try? container.decodeIfPresent(Bool.self, forKey: .flashAttention)) ?? fallback.flashAttention
         enableTools = (try? container.decodeIfPresent(Bool.self, forKey: .enableTools)) ?? fallback.enableTools
         maxToolRounds = (try? container.decodeIfPresent(Int.self, forKey: .maxToolRounds)) ?? fallback.maxToolRounds
+        agentMode = (try? container.decodeIfPresent(AgentMode.self, forKey: .agentMode)) ?? fallback.agentMode
+        permissionMode = (try? container.decodeIfPresent(PermissionMode.self, forKey: .permissionMode)) ?? fallback.permissionMode
     }
 
     static func load() -> AppSettings {
@@ -239,6 +327,11 @@ final class ChatStore: ObservableObject {
     @Published var pulse = 0
     @Published var thinkingIDs: Set<UUID> = []
     @Published var toolStatus: String?
+    @Published var conversations: [ConversationMeta] = []
+    @Published var activeConversationID = UUID()
+    @Published var pendingApproval: ApprovalRequest?
+    @Published var externalFilePrompt: String?
+    @Published var isSummarizing = false
     @Published var settings = AppSettings.load() {
         didSet { scheduleSettingsSave() }
     }
@@ -249,6 +342,10 @@ final class ChatStore: ObservableObject {
     private var didBootstrap = false
     private var lastPulseTime: TimeInterval = 0
     private var saveWork: DispatchWorkItem?
+    private var approvalSemaphore: DispatchSemaphore?
+    private var approvalResult: Bool?
+    private var externalSemaphore: DispatchSemaphore?
+    private var externalResult: URL?
 
     static let modelsDirectory: URL = {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -262,6 +359,20 @@ final class ChatStore: ObservableObject {
 
     init() {
         try? FileManager.default.createDirectory(at: Self.modelsDirectory, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: Self.conversationsDirectory, withIntermediateDirectories: true)
+
+        // 读取沙箱外的文件必须由用户亲手选，这里挂一个阻塞式回调给工具层
+        ToolRegistry.externalFileRequester = { [weak self] hint in
+            guard let self else { return nil }
+            let semaphore = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async {
+                self.externalSemaphore = semaphore
+                self.externalFilePrompt = hint
+            }
+            _ = semaphore.wait(timeout: .now() + 180)
+            self.externalSemaphore = nil
+            return self.externalResult
+        }
     }
 
     // MARK: - 启动
@@ -270,7 +381,7 @@ final class ChatStore: ObservableObject {
         guard !didBootstrap else { return }
         didBootstrap = true
         refreshModels()
-        loadSession()
+        loadConversations()
 
         if settings.autoLoadLastModel,
            let saved = UserDefaults.standard.string(forKey: "lastModelPath"),
@@ -432,7 +543,6 @@ final class ChatStore: ObservableObject {
                     self.isLoadingModel = false
                     self.lastStats = nil
                     self.phase = .idle
-                    self.messages = []
                     self.saveSession()
                     UserDefaults.standard.set(path, forKey: "lastModelPath")
                 }
@@ -585,7 +695,7 @@ final class ChatStore: ObservableObject {
         let system = systemPromptWithTools()
         let sampling = settings.sampling
         let disableThinking = settings.disableThinking
-        let toolsEnabled = settings.enableTools
+        let toolsEnabled = settings.enableTools && settings.agentMode == .work
         let maxRounds = settings.maxToolRounds
         let cancellation = self.cancellation
 
@@ -622,12 +732,21 @@ final class ChatStore: ObservableObject {
                 var results = ""
                 for call in calls {
                     if cancellation.isCancelled { break }
+                    let auth = self.authorize(call)
+                    guard auth.allowed else {
+                        let denied = ToolResult(output: "用户拒绝了这次 \(call.name) 调用", ok: false)
+                        results += "<tool_result name=\"\(call.name)\">\n用户拒绝了这次调用，不要重试，直接告诉用户你没能拿到数据。\n</tool_result>\n"
+                        DispatchQueue.main.async {
+                            self.recordTool(call: call, result: denied, seconds: 0, auto: false, on: assistantID)
+                        }
+                        continue
+                    }
                     DispatchQueue.main.async { self.toolStatus = "\(call.name) \(call.summary)" }
                     let started = Date()
                     let result = ToolRegistry.execute(call)
                     let seconds = Date().timeIntervalSince(started)
                     DispatchQueue.main.async {
-                        self.recordTool(call: call, result: result, seconds: seconds, on: assistantID)
+                        self.recordTool(call: call, result: result, seconds: seconds, auto: auth.auto, on: assistantID)
                     }
                     results += "<tool_result name=\"\(call.name)\">\n\(result.output)\n</tool_result>\n"
                 }
@@ -655,7 +774,7 @@ final class ChatStore: ObservableObject {
 
     private func systemPromptWithTools() -> String {
         var prompt = settings.systemPrompt
-        if settings.enableTools {
+        if settings.enableTools, settings.agentMode == .work {
             prompt += "\n\n" + ToolRegistry.specs
         }
         return prompt
@@ -671,7 +790,7 @@ final class ChatStore: ObservableObject {
         pulse &+= 1
     }
 
-    private func recordTool(call: ToolCall, result: ToolResult, seconds: Double, on id: UUID) {
+    private func recordTool(call: ToolCall, result: ToolResult, seconds: Double, auto: Bool, on id: UUID) {
         guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
         var message = messages[index]
         let run = ToolRun(name: call.name,
@@ -679,7 +798,8 @@ final class ChatStore: ObservableObject {
                           output: result.output,
                           ok: result.ok,
                           imagePath: result.imagePath,
-                          seconds: seconds)
+                          seconds: seconds,
+                          auto: auto)
         message.toolRuns.append(run)
         if let path = result.imagePath, !message.imagePaths.contains(path) {
             message.imagePaths.append(path)
@@ -760,15 +880,255 @@ final class ChatStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
 
-    private func saveSession() {
-        guard let data = try? JSONEncoder().encode(messages) else { return }
-        try? data.write(to: Self.sessionFile, options: .atomic)
+    static var conversationsDirectory: URL {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return documents.appendingPathComponent("Conversations", isDirectory: true)
     }
 
-    private func loadSession() {
-        guard let data = try? Data(contentsOf: Self.sessionFile),
-              let saved = try? JSONDecoder().decode([ChatMessage].self, from: data) else { return }
-        messages = saved
+    private static var indexFile: URL {
+        conversationsDirectory.appendingPathComponent("index.json")
+    }
+
+    private func fileURL(for id: UUID) -> URL {
+        Self.conversationsDirectory.appendingPathComponent("\(id.uuidString).json")
+    }
+
+    private func loadConversations() {
+        try? FileManager.default.createDirectory(at: Self.conversationsDirectory, withIntermediateDirectories: true)
+
+        if let data = try? Data(contentsOf: Self.indexFile),
+           let saved = try? JSONDecoder().decode([ConversationMeta].self, from: data),
+           !saved.isEmpty {
+            conversations = saved
+        }
+
+        if conversations.isEmpty {
+            // 0.2.x 之前只有一个 session.json，迁移成第一段对话
+            var meta = ConversationMeta()
+            if let data = try? Data(contentsOf: Self.sessionFile),
+               let saved = try? JSONDecoder().decode([ChatMessage].self, from: data),
+               !saved.isEmpty {
+                messages = saved
+                meta.title = Self.title(for: saved)
+                meta.messageCount = saved.count
+            }
+            conversations = [meta]
+            activeConversationID = meta.id
+            saveSession()
+            return
+        }
+
+        conversations.sort { $0.updatedAt > $1.updatedAt }
+        activeConversationID = conversations[0].id
+        messages = loadMessages(activeConversationID)
+    }
+
+    private func loadMessages(_ id: UUID) -> [ChatMessage] {
+        guard let data = try? Data(contentsOf: fileURL(for: id)),
+              let saved = try? JSONDecoder().decode([ChatMessage].self, from: data) else { return [] }
+        return saved
+    }
+
+    private func saveSession() {
+        if let data = try? JSONEncoder().encode(messages) {
+            try? data.write(to: fileURL(for: activeConversationID), options: .atomic)
+        }
+        if let index = conversations.firstIndex(where: { $0.id == activeConversationID }) {
+            if conversations[index].title == "新对话", !messages.isEmpty {
+                conversations[index].title = Self.title(for: messages)
+            }
+            conversations[index].updatedAt = Date()
+            conversations[index].messageCount = messages.count
+        } else if !messages.isEmpty {
+            var meta = ConversationMeta(id: activeConversationID)
+            meta.title = Self.title(for: messages)
+            meta.messageCount = messages.count
+            conversations.append(meta)
+        }
+        persistIndex()
+    }
+
+    private func persistIndex() {
+        conversations.sort { $0.updatedAt > $1.updatedAt }
+        if let data = try? JSONEncoder().encode(conversations) {
+            try? data.write(to: Self.indexFile, options: .atomic)
+        }
+    }
+
+    static func title(for messages: [ChatMessage]) -> String {
+        guard let first = messages.first(where: { $0.role == .user && !$0.text.isEmpty }) else {
+            return "新对话"
+        }
+        let text = first.text.replacingOccurrences(of: "\n", with: " ")
+        return text.count > 18 ? String(text.prefix(18)) + "…" : text
+    }
+
+    static func transcript(_ messages: [ChatMessage]) -> String {
+        var lines: [String] = []
+        for message in messages.suffix(24) where !message.text.isEmpty {
+            lines.append((message.role == .user ? "用户：" : "助手：") + message.text)
+        }
+        var text = lines.joined(separator: "\n")
+        if text.count > 3000 { text = String(text.suffix(3000)) }
+        return text
+    }
+
+    // MARK: - 对话管理
+
+    func newConversation() {
+        guard !isGenerating else { return }
+        saveSession()
+        let meta = ConversationMeta()
+        conversations.insert(meta, at: 0)
+        activeConversationID = meta.id
+        messages = []
+        thinkingIDs = []
+        pulse &+= 1
+        persistIndex()
+        let engine = self.engine
+        queue.async { engine.resetContext() }
+    }
+
+    func selectConversation(_ id: UUID) {
+        guard !isGenerating, id != activeConversationID else { return }
+        saveSession()
+        activeConversationID = id
+        messages = loadMessages(id)
+        thinkingIDs = []
+        pulse &+= 1
+        let engine = self.engine
+        queue.async { engine.resetContext() }
+    }
+
+    func renameConversation(_ id: UUID, title: String) {
+        guard let index = conversations.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        conversations[index].title = trimmed.isEmpty ? "新对话" : trimmed
+        persistIndex()
+    }
+
+    func deleteConversation(_ id: UUID) {
+        guard !isGenerating else { return }
+        try? FileManager.default.removeItem(at: fileURL(for: id))
+        conversations.removeAll { $0.id == id }
+        if conversations.isEmpty {
+            let meta = ConversationMeta()
+            conversations = [meta]
+            activeConversationID = meta.id
+            messages = []
+        } else if activeConversationID == id {
+            activeConversationID = conversations[0].id
+            messages = loadMessages(activeConversationID)
+        }
+        persistIndex()
+    }
+
+    /// 长按某条回复：总结到这一条为止的上下文，开一段新对话接着聊
+    func continueInNewConversation(from messageID: UUID) {
+        guard !isGenerating, !isSummarizing else { return }
+        guard let index = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        let slice = Array(messages.prefix(through: index))
+        let conversation = Self.transcript(slice)
+        guard !conversation.isEmpty else { return }
+
+        saveSession()
+        isSummarizing = true
+
+        var sampling = settings.sampling
+        sampling.maxTokens = 320
+        sampling.temperature = 0.3
+        let engine = self.engine
+        let loaded = engine.isLoaded
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            var summary = ""
+            if loaded {
+                let prompt = ChatMessage(role: .user,
+                                         text: "把下面这段对话压缩成不超过 200 字的要点，保留结论、数字、待办事项，不要寒暄：\n\n" + conversation)
+                var collected = ""
+                _ = try? engine.generate(
+                    messages: [prompt],
+                    systemPrompt: "你在做对话摘要，只输出要点。",
+                    settings: sampling,
+                    disableThinking: true,
+                    onText: { chunk in collected += chunk },
+                    onPrefill: { _, _ in },
+                    onStarted: { },
+                    isCancelled: { false })
+                summary = MessageText.clean(collected).text
+            }
+            if summary.isEmpty {
+                summary = String(conversation.suffix(400))
+            }
+            let finalSummary = summary
+
+            DispatchQueue.main.async {
+                self.isSummarizing = false
+                let meta = ConversationMeta()
+                self.conversations.insert(meta, at: 0)
+                self.activeConversationID = meta.id
+                var carried = ChatMessage(role: .assistant, text: "（承接上一段对话）\n\n" + finalSummary)
+                carried.promptText = "上一段对话的要点：\n" + finalSummary
+                self.messages = [carried]
+                self.thinkingIDs = []
+                self.persistIndex()
+                self.queue.async { self.engine.resetContext() }
+                self.pulse &+= 1
+            }
+        }
+    }
+
+    // MARK: - 权限
+
+    private func authorize(_ call: ToolCall) -> (allowed: Bool, auto: Bool) {
+        let risk = ToolRegistry.risk(of: call.name)
+
+        if settings.agentMode != .work {
+            return (false, false)
+        }
+
+        switch settings.permissionMode {
+        case .allowAll:
+            return (true, true)
+        case .highRiskOnly:
+            if risk == .normal { return (true, true) }
+        case .alwaysAsk:
+            break
+        }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        approvalResult = nil
+        let request = ApprovalRequest(tool: call.name,
+                                      summary: call.summary,
+                                      risk: risk,
+                                      detail: ToolRegistry.description(of: call.name))
+        DispatchQueue.main.async {
+            self.approvalSemaphore = semaphore
+            self.pendingApproval = request
+        }
+        _ = semaphore.wait(timeout: .now() + 300)
+        return (approvalResult ?? false, false)
+    }
+
+    func approvePendingTool() {
+        approvalResult = true
+        pendingApproval = nil
+        approvalSemaphore?.signal()
+        approvalSemaphore = nil
+    }
+
+    func denyPendingTool() {
+        approvalResult = false
+        pendingApproval = nil
+        approvalSemaphore?.signal()
+        approvalSemaphore = nil
+    }
+
+    func resolveExternalFile(_ url: URL?) {
+        externalResult = url
+        externalFilePrompt = nil
+        externalSemaphore?.signal()
     }
 
     var statusText: String {

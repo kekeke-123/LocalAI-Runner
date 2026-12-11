@@ -48,6 +48,9 @@ xcrun --sdk iphoneos swiftc \
   -framework Metal -framework MetalKit -framework Accelerate \
   -framework CoreGraphics -framework CoreFoundation \
   -framework WebKit -framework PDFKit \
+  -framework CoreLocation -framework Contacts -framework CoreBluetooth \
+  -framework Photos -framework Vision -framework CoreTelephony \
+  -framework AVFoundation -framework Network -framework NetworkExtension \
   -lc++ \
   "${SOURCES[@]}" \
   -o "$APP/LocalAI"
