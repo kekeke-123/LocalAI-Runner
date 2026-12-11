@@ -140,8 +140,8 @@ final class LlamaEngine {
         let target = max(512, min(requestedContext, ceiling))
         let batch = Int32(max(64, min(batchSize, 2048)))
         cparams.n_ctx = UInt32(target)
-        cparams.n_batch = batch
-        cparams.n_ubatch = min(batch, 512)
+        cparams.n_batch = UInt32(batch)
+        cparams.n_ubatch = UInt32(min(batch, 512))
         cparams.n_seq_max = 1
         let workerCount = Int32(max(1, min(8, threads)))
         threadCount = Int(workerCount)
