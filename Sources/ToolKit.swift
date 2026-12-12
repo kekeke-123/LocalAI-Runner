@@ -147,10 +147,10 @@ enum ToolRegistry {
         10. scan_bluetooth {} 扫周边蓝牙设备
         11. read_photos {"limit":10,"export":false} 最近的照片和视频清单；export=true 会把缩略图存进沙箱，再用 ocr_image 看图里文字
         12. read_wifi {} 当前网络类型和 Wi-Fi 名称
-        15. read_calendar {"days":7} 接下来的日程
-        16. read_clipboard {} 剪贴板文字
-        13. ocr_image {"path":"images/gen-1.png"} 识别图片里的文字
-        14. request_external_file {"hint":"想读什么文件"} 请用户手动挑一个沙箱外的文件
+        13. read_calendar {"days":7} 接下来的日程
+        14. read_clipboard {} 剪贴板文字
+        15. ocr_image {"path":"images/gen-1.png"} 识别图片里的文字
+        16. request_external_file {"hint":"想读什么文件"} 请用户手动挑一个沙箱外的文件
 
         规则：不需要工具就直接回答；回答里不要重复工具返回的原始全文。
         """

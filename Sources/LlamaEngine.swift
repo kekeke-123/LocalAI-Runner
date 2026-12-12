@@ -26,7 +26,7 @@ struct SamplingSettings {
     var repeatPenalty: Float = 1.1
     var penaltyLastN: Int = 256
     var maxTokens: Int = 512
-    var stopSequences: [String] = []
+    var stopSequences: [String] = ["<|im_end|>", "<|im_start|>", "<|endoftext|>", "<|eot_id|>", "<|start_header_id|>"]
 }
 
 struct GenerationStats {
@@ -122,7 +122,7 @@ final class LlamaEngine {
         backendSummary = LlamaEngine.detectBackends()
 
         var mparams = llama_model_default_params()
-        mparams.n_gpu_layers = gpuLayers
+        mparams.n_gpu_layers = gpuLayers <= 0 ? 999 : gpuLayers
         mparams.load_mode = LLAMA_LOAD_MODE_MMAP
         mparams.use_extra_bufts = false
 
@@ -130,7 +130,7 @@ final class LlamaEngine {
             throw LlamaError.modelLoadFailed(path)
         }
         model = loaded
-        offloadedLayers = mparams.n_gpu_layers
+        offloadedLayers = min(Int(mparams.n_gpu_layers), Int(llama_model_n_layer(loaded)))
 
         guard let vocabPtr = llama_model_get_vocab(loaded) else {
             shutdown()
@@ -325,6 +325,7 @@ final class LlamaEngine {
         }
 
         let genStart = DispatchTime.now().uptimeNanoseconds
+        var pieceBuffer = [CChar](repeating: 0, count: 256)
         var pendingBytes: [UInt8] = []
         var visible = ""
         var generated = 0
@@ -339,11 +340,10 @@ final class LlamaEngine {
             llama_sampler_accept(chain, id)
             if llama_vocab_is_eog(vocab, id) { break }
 
-            var piece = [CChar](repeating: 0, count: 512)
-            let pieceLength = llama_token_to_piece(vocab, id, &piece, 512, 0, false)
+            let pieceLength = llama_token_to_piece(vocab, id, &pieceBuffer, 256, 0, false)
             if pieceLength > 0 {
                 for i in 0..<Int(pieceLength) {
-                    pendingBytes.append(UInt8(bitPattern: piece[i]))
+                    pendingBytes.append(UInt8(bitPattern: pieceBuffer[i]))
                 }
             }
 
@@ -363,8 +363,9 @@ final class LlamaEngine {
                     onText(text)
                 }
                 lastFlush = now
-                if !stops.isEmpty, stops.contains(where: { visible.contains($0) }) {
-                    break
+                if !stops.isEmpty {
+                    let window = visible.count > 96 ? String(visible.suffix(96)) : visible
+                    if stops.contains(where: { window.contains($0) }) { break }
                 }
             }
         }

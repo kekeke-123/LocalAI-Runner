@@ -549,7 +549,7 @@ final class ChatStore: ObservableObject {
                                            contextSize: engine.contextSize,
                                            gpuLayers: Int(engine.offloadedLayers),
                                            threads: engine.threadCount,
-                                           compute: engine.supportsGPU && layers != 0 ? "Metal" : "CPU",
+                                           compute: engine.backendSummary.lowercased().contains("metal") ? "Metal" : "CPU",
                                            kvText: engine.kvCacheText,
                                            backend: engine.backendSummary)
                 DispatchQueue.main.async {

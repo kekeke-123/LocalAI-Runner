@@ -22,7 +22,7 @@ targets:
         INFOPLIST_FILE: Sources/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         PRODUCT_NAME: LocalAI
-        PRODUCT_BUNDLE_IDENTIFIER: com.keweiyi.localai
+        PRODUCT_BUNDLE_IDENTIFIER: com.superKE.ai
         SWIFT_OBJC_BRIDGING_HEADER: Sources/LocalAI-Bridging-Header.h
         HEADER_SEARCH_PATHS: "$(SRCROOT)/third_party/llama.cpp/include $(SRCROOT)/third_party/llama.cpp/ggml/include"
         OTHER_LDFLAGS: "$(SRCROOT)/build/lib/libllama_all.a -lc++"
