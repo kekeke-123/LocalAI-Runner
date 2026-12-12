@@ -130,7 +130,7 @@ final class LlamaEngine {
             throw LlamaError.modelLoadFailed(path)
         }
         model = loaded
-        offloadedLayers = min(Int(mparams.n_gpu_layers), Int(llama_model_n_layer(loaded)))
+        offloadedLayers = min(mparams.n_gpu_layers, Int32(llama_model_n_layer(loaded)))
 
         guard let vocabPtr = llama_model_get_vocab(loaded) else {
             shutdown()
